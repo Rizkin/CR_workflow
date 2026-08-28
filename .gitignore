@@ -17,3 +17,5 @@ logs/*.log
 .DS_Store
 Thumbs.db
 desktop.ini
+# Generated summaries
+summaries/
