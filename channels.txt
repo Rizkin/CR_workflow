@@ -1,0 +1,16 @@
+# One YouTube channel URL or @handle per line.
+# Blank lines and lines starting with # are ignored.
+# Print only:  python yt_summarize.py --channels channels.txt --no-telegram
+# Telegram:    python yt_summarize.py --channels channels.txt
+# (omit --no-telegram once TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set in .env)
+#
+# Commented examples only (not processed):
+# https://www.youtube.com/@YourChannelHandle
+# @AnotherHandle
+
+https://www.youtube.com/@TheDuran
+https://www.youtube.com/theprintindia
+https://www.youtube.com/@ForwardGuidanceBW
+https://www.youtube.com/@TheDailyGold
+https://www.youtube.com/@wgowshipping
+https://www.youtube.com/@thebondeconomist

@@ -1,0 +1,7 @@
+youtube-transcript-api>=1.0.0
+yt-dlp>=2024.0.0
+requests>=2.31.0
+python-dotenv>=1.0.0
+python-docx>=1.1.0
+tzdata>=2024.1
+

@@ -1,0 +1,19 @@
+# Secrets
+.env
+
+# Virtualenv
+.venv/
+venv/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs (keep logs/.gitignore)
+logs/*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini

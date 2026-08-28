@@ -1,0 +1,4 @@
+date,prompt_tokens,completion_tokens,total_tokens,usd_est,model
+2026-08-25,48791,13492,62283,0.116251,anthropic/claude-haiku-4.5
+2026-08-26,79784,16637,96421,0.162969,anthropic/claude-haiku-4.5
+2026-08-27,58838,13067,71905,0.124173,anthropic/claude-haiku-4.5
