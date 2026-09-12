@@ -1,0 +1,13 @@
+must_contain_numbers:
+  - "175000"
+  - "4.2"
+  - "4.8"
+  - "2023"
+must_not_contain:
+  - NordVPN
+  - SAVE20
+  - subscribe
+  - smash that
+expected_entities:
+  - Federal Reserve
+  - BIS

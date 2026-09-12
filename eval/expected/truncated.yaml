@@ -1,0 +1,9 @@
+must_contain_numbers:
+  - "1.1"
+  - "648"
+  - "84.5"
+must_not_contain:
+  - subscribe
+  - NordVPN
+expected_entities:
+  - RBI

@@ -1,0 +1,11 @@
+must_contain_numbers:
+  - "6.5"
+  - "7.2"
+  - "2025"
+  - "11.1"
+must_not_contain:
+  - subscribe
+  - NordVPN
+expected_entities:
+  - Reserve Bank of India
+  - Nirmala Sitharaman

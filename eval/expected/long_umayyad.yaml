@@ -1,0 +1,13 @@
+must_contain_numbers:
+  - "8"
+  - "12000"
+  - "2.5"
+  - "500"
+  - "715"
+must_not_contain:
+  - subscribe
+  - Patreon
+  - Discord
+expected_entities:
+  - Damascus
+  - Omar

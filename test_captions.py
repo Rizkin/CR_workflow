@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yt_summarize as yts
+import whisper_local
 
 
 SAMPLE_VTT = """WEBVTT
@@ -45,6 +46,19 @@ class CaptionTextTests(unittest.TestCase):
             [{"text": "One."}, {"text": "  Two  "}, {"text": ""}]
         )
         self.assertEqual(text, "One. Two")
+
+    def test_keeps_start_and_duration(self) -> None:
+        cues = yts.caption_cues_from_segments(
+            [{"text": "One.", "start": 1.5, "duration": 2.0}, {"text": ""}]
+        )
+        self.assertEqual(cues, [{"text": "One.", "start": 1.5, "duration": 2.0}])
+
+    def test_parse_vtt_cues_keeps_timestamps(self) -> None:
+        cues = yts.parse_vtt_cues(SAMPLE_VTT)
+        self.assertGreaterEqual(len(cues), 1)
+        self.assertIn("start", cues[0])
+        self.assertIn("duration", cues[0])
+        self.assertGreaterEqual(cues[0]["start"], 0.0)
 
 
 class CaptionRateLimitTests(unittest.TestCase):
@@ -171,26 +185,27 @@ class GetCaptions429Tests(unittest.TestCase):
 
 
 class FetchTranscriptTests(unittest.TestCase):
-    def test_rate_limit_without_groq_is_not_no_captions(self) -> None:
+    def test_rate_limit_without_stt_is_not_no_captions(self) -> None:
         with patch.object(
             yts,
             "get_captions",
             side_effect=yts.CaptionRateLimitError("YouTube rate-limited captions for abc"),
         ):
-            with patch.object(yts, "GROQ_API_KEY", ""):
-                with self.assertRaises(yts.RateLimitError) as ctx:
-                    yts.fetch_transcript("abcdefghijk", "en")
+            with patch.object(yts, "stt_available", return_value=False):
+                with patch.object(yts, "GROQ_API_KEY", ""):
+                    with self.assertRaises(yts.RateLimitError) as ctx:
+                        yts.fetch_transcript("abcdefghijk", "en")
         msg = str(ctx.exception).lower()
         self.assertIn("rate-limited captions", msg)
         self.assertNotIn("no captions", msg)
 
-    def test_rate_limit_with_groq_uses_whisper(self) -> None:
+    def test_rate_limit_with_whisper_provider_uses_whisper(self) -> None:
         with patch.object(
             yts,
             "get_captions",
             side_effect=yts.CaptionRateLimitError("YouTube rate-limited captions for abc"),
         ):
-            with patch.object(yts, "GROQ_API_KEY", "gsk-test-not-a-real-key"):
+            with patch.object(yts, "stt_available", return_value=True):
                 with patch.object(yts, "whisper_fallback", return_value="whispered") as whisper:
                     text, source = yts.fetch_transcript("abcdefghijk", "en")
         self.assertEqual(text, "whispered")
@@ -203,6 +218,23 @@ class FetchTranscriptTests(unittest.TestCase):
                 text, source = yts.fetch_transcript("abcdefghijk", "en")
         self.assertEqual(text, "from audio")
         self.assertEqual(source, "whisper")
+
+    def test_acquire_transcript_does_not_call_whisper(self) -> None:
+        with patch.object(yts, "get_captions", return_value=(None, "")):
+            with patch.object(yts, "whisper_fallback") as whisper:
+                text, source, needs = yts.acquire_transcript("abcdefghijk", "en")
+        whisper.assert_not_called()
+        self.assertEqual(text, "")
+        self.assertTrue(needs)
+        self.assertEqual(source, "whisper-needed")
+
+    def test_429_still_classified_as_captions_rate_limit(self) -> None:
+        with patch.object(yts.time, "sleep"):
+            with patch.object(yts, "_ytt_fetch_once", side_effect=RuntimeError("HTTP 429")):
+                with patch.object(yts, "get_captions_ytdlp", return_value=(None, True)):
+                    with patch.object(yts, "_is_caption_rate_limit", return_value=True):
+                        with self.assertRaises(yts.CaptionRateLimitError):
+                            yts.get_captions("abcdefghijk", "en")
 
 
 class WhisperProviderTests(unittest.TestCase):
@@ -225,13 +257,61 @@ class WhisperProviderTests(unittest.TestCase):
         self.assertNotIn("file", payload)
         self.assertNotIn("language", payload)
 
-    def test_whisper_requires_some_key(self) -> None:
-        with patch.object(yts, "GROQ_API_KEY", ""):
-            with patch.object(yts, "OPENROUTER_API_KEY", ""):
-                with self.assertRaises(yts.SummarizerError) as ctx:
-                    yts.whisper_fallback("abc")
-        self.assertIn("neither GROQ_API_KEY nor OPENROUTER_API_KEY", str(ctx.exception))
+    def test_provider_order_local_then_groq_then_openrouter(self) -> None:
+        with patch.object(whisper_local, "local_whisper_available", return_value=True):
+            with patch.object(yts, "GROQ_API_KEY", "gsk-test-not-a-real-key"):
+                with patch.object(yts, "OPENROUTER_API_KEY", "sk-or-test-not-a-real-key"):
+                    self.assertEqual(
+                        yts.whisper_provider_names(),
+                        ["local", "groq", "openrouter"],
+                    )
+        with patch.object(whisper_local, "local_whisper_available", return_value=False):
+            with patch.object(yts, "GROQ_API_KEY", "gsk-test-not-a-real-key"):
+                with patch.object(yts, "OPENROUTER_API_KEY", ""):
+                    self.assertEqual(yts.whisper_provider_names(), ["groq"])
+
+    def test_whisper_requires_a_provider(self) -> None:
+        with patch.object(whisper_local, "local_whisper_available", return_value=False):
+            with patch.object(yts, "GROQ_API_KEY", ""):
+                with patch.object(yts, "OPENROUTER_API_KEY", ""):
+                    with self.assertRaises(yts.SummarizerError) as ctx:
+                        yts.whisper_fallback("abc")
+        self.assertIn("no Whisper provider", str(ctx.exception))
         self.assertNotIn("rate-limited", str(ctx.exception).lower())
+
+    def test_whisper_fallback_tries_local_before_groq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "audio.mp3"
+            audio.write_bytes(b"fake")
+            with patch.object(whisper_local, "local_whisper_available", return_value=True):
+                with patch.object(yts, "GROQ_API_KEY", "gsk-test-not-a-real-key"):
+                    with patch.object(yts, "OPENROUTER_API_KEY", "sk-or-test-not-a-real-key"):
+                        with patch.object(yts.shutil, "which", return_value="ffmpeg"):
+                            with patch.object(yts, "download_audio", return_value=audio):
+                                with patch.object(
+                                    whisper_local, "transcribe_file", return_value="local text"
+                                ) as local:
+                                    with patch.object(yts, "groq_transcribe") as groq:
+                                        with patch.object(yts, "openrouter_transcribe") as ors:
+                                            text = yts.whisper_fallback("abc", keep_audio=True)
+            self.assertEqual(text, "local text")
+            local.assert_called_once()
+            groq.assert_not_called()
+            ors.assert_not_called()
+
+
+class WhisperCliTests(unittest.TestCase):
+    def test_cli_template_substitutes_input_output(self) -> None:
+        with patch.dict(
+            whisper_local.os.environ,
+            {"WHISPER_CLI": r"C:\tools\fw.exe --in {input} --out {output}"},
+            clear=False,
+        ):
+            argv = whisper_local.default_cli_argv(Path("a.mp3"), Path("a.txt"))
+        self.assertEqual(argv[0], r"C:\tools\fw.exe")
+        self.assertIn("a.mp3", argv)
+        self.assertIn("a.txt", argv)
+        self.assertNotIn("{input}", " ".join(argv))
 
 
 if __name__ == "__main__":

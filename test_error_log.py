@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import error_log
 from token_usage import IST
@@ -14,18 +15,18 @@ from token_usage import IST
 
 class RedactTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._saved = {k: os.environ.get(k) for k in error_log.SECRET_ENV_NAMES}
-        os.environ["OPENROUTER_API_KEY"] = "sk-or-v1-unittest-openrouter-key"
-        os.environ["GROQ_API_KEY"] = "gsk_unittest_groq_key"
-        os.environ["TELEGRAM_BOT_TOKEN"] = "123456789:AAHunittestBotTokenValueXX"
-        os.environ["TELEGRAM_CHAT_ID"] = "-1001234567890"
-
-    def tearDown(self) -> None:
-        for name, val in self._saved.items():
-            if val is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = val
+        env = patch.dict(
+            os.environ,
+            {
+                "OPENROUTER_API_KEY": "sk-or-v1-unittest-openrouter-key",
+                "GROQ_API_KEY": "gsk_unittest_groq_key",
+                "TELEGRAM_BOT_TOKEN": "123456789:AAHunittestBotTokenValueXX",
+                "TELEGRAM_CHAT_ID": "-1001234567890",
+            },
+            clear=False,
+        )
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_redacts_env_secrets_and_common_shapes(self) -> None:
         raw = (

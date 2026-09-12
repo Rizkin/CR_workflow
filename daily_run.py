@@ -31,6 +31,7 @@ load_dotenv(ROOT / ".env")
 
 from token_usage import (  # noqa: E402
     DEFAULT_CSV_PATH,
+    DEFAULT_LOOKBACK_DAYS,
     flush_usage_to_csv,
     ist_content_window,
     ist_morning_log_stamp,
@@ -41,6 +42,8 @@ from token_usage import (  # noqa: E402
 )
 import yt_summarize as yts  # noqa: E402
 from brief_core import BriefError, default_output_path, run_pipeline  # noqa: E402
+from llm_client import LlmError, default_model, preflight_llm, reset_backend  # noqa: E402
+import whisper_local  # noqa: E402
 from error_log import mark_recovered, record_job_failure, redact  # noqa: E402
 
 TASK_NAME = "CR_workflow Daily Brief"
@@ -128,16 +131,16 @@ def wait_for_network(seconds: int = 90) -> bool:
 
 
 def _summarizer_args(content_day: date, *, no_telegram: bool) -> argparse.Namespace:
-    start, end = ist_content_window(content_day)
+    start, end = ist_content_window(content_day, DEFAULT_LOOKBACK_DAYS)
     return argparse.Namespace(
         url=None,
         channels=str(CHANNELS_FILE),
-        days=1,
+        days=DEFAULT_LOOKBACK_DAYS,
         ist_yesterday=False,
         date=content_day.isoformat(),
         content_window=(start, end),
         max_minutes=yts.MAX_VIDEO_MINUTES,
-        model=yts.OPENROUTER_MODEL,
+        model=yts.DEFAULT_MODEL,
         lang="en",
         no_telegram=no_telegram,
         save_dir=str(SAVE_DIR),
@@ -166,23 +169,47 @@ def send_or_fail(path: Path, caption: str) -> None:
 
 
 def run_job(content_day: date, *, no_telegram: bool) -> int:
-    """Full stack for one IST content day. Returns process exit code."""
+    """Full stack for one IST content day. Returns process exit code.
+
+    GPU phases (never overlap Whisper and Ollama):
+      0 preflight (CPU)
+      1 captions for all videos (no GPU)
+      2 queued Whisper, then unload Whisper
+      3 summarize + digest (Ollama)
+      4 analyst brief (Ollama)
+      5 Telegram + token CSV (CPU; CSV flushed in main)
+    """
     reset_usage()
+    reset_backend()
+    job_t0 = time.perf_counter()
+    status = preflight_llm()
+    log(f"Phase 0 preflight: {status} ({time.perf_counter() - job_t0:.1f}s)")
+    log(f"Whisper: {whisper_local.preflight_whisper(required=False)}")
     ns = _summarizer_args(content_day, no_telegram=True)
+    ns.model = default_model()
     yts.MAX_RETRIES = max(0, int(ns.max_retries))
+    win_start, win_end = ns.content_window
     log(
         f"Content day {content_day.isoformat()} IST | "
+        f"listing window {win_start.strftime('%Y-%m-%d %H:%M')} <= t < "
+        f"{win_end.strftime('%Y-%m-%d %H:%M')} IST ({DEFAULT_LOOKBACK_DAYS} day(s)) | "
         f"outputs digest_{content_day.strftime('%Y%m%d')}.md/.docx, "
-        f"analyst-brief-{content_day.isoformat()}.md"
+        f"analyst-brief-{content_day.isoformat()}.md | model={ns.model}"
     )
+    log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize/digest")
     rc, newly = yts.run_channels_file(ns, auto_digest=False)
     log(f"Channel pass: newly_summarized={newly} exit={rc}")
     if newly < 1:
-        log("No new videos; skipping digest, analyst brief, and the analyst-brief Telegram send.")
+        log(
+            f"No new videos; skipping digest, analyst brief, and the analyst-brief Telegram send. "
+            f"Job wall {time.perf_counter() - job_t0:.1f}s"
+        )
         return rc
 
     channels = yts.parse_channels_file(Path(ns.channels))
+    t_digest = time.perf_counter()
     result = yts.build_and_deliver_digest(ns, channel_urls=channels)
+    log(f"Digest wall {time.perf_counter() - t_digest:.1f}s")
     if result is None:
         log("ERROR: at least one new video but digest was not built")
         return 1
@@ -191,10 +218,12 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         f"Digest kept local (not sent to Telegram): {_md_path.name} + {docx_path.name}"
     )
 
-    log(f"Building analyst brief from {docx_path.name} ...")
+    log(f"Phase 4: analyst brief from {docx_path.name} (Ollama / LLM) ...")
+    t_brief = time.perf_counter()
     markdown, meta = run_pipeline(
         docx_path, model=ns.model, date_override=content_day.isoformat()
     )
+    log(f"Phase 4 brief wall {time.perf_counter() - t_brief:.1f}s")
     out = default_output_path(docx_path, content_day.isoformat())
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(markdown, encoding="utf-8")
@@ -204,6 +233,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
     log(f"Items: {meta.get('item_count')} | desks: {desk_bits or 'none'}")
     if not no_telegram:
         send_or_fail(out, f"Analyst brief {content_day.isoformat()}")
+    log(f"Job wall {time.perf_counter() - job_t0:.1f}s")
     return rc
 
 
@@ -376,12 +406,13 @@ def query_scheduled_task() -> str:
 
 
 def print_dry_run(content_day: date, morning_ymd: str) -> None:
-    start, end = ist_content_window(content_day)
+    start, end = ist_content_window(content_day, DEFAULT_LOOKBACK_DAYS)
     ymd = content_day.strftime("%Y%m%d")
     log(f"Now IST: {ist_now().strftime('%Y-%m-%d %H:%M:%S %Z')}")
     log(f"Content day (IST yesterday unless --date): {content_day.isoformat()}")
     log(
-        f"Listing window: {start.strftime('%Y-%m-%d %H:%M')} <= t < "
+        f"Listing window ({DEFAULT_LOOKBACK_DAYS} IST day(s)): "
+        f"{start.strftime('%Y-%m-%d %H:%M')} <= t < "
         f"{end.strftime('%Y-%m-%d %H:%M')} Asia/Kolkata"
     )
     log(f"Digest: {SAVE_DIR / f'digest_{ymd}.md'} + .docx")
@@ -389,7 +420,7 @@ def print_dry_run(content_day: date, morning_ymd: str) -> None:
     log(f"Token CSV: {DEFAULT_CSV_PATH} row date={content_day.isoformat()}")
     log(f"Log file: {LOG_DIR / f'daily_{morning_ymd}.log'}")
     log(f"Task name: {TASK_NAME}")
-    log("Dry-run: no YouTube, OpenRouter, Telegram, or CSV write.")
+    log("Dry-run: no YouTube, Ollama, OpenRouter, Telegram, or CSV write.")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -471,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     tb = ""
     try:
         rc = run_job(content_day, no_telegram=args.no_telegram)
-    except (yts.SummarizerError, BriefError) as e:
+    except (yts.SummarizerError, BriefError, LlmError) as e:
         rc = 1
         detail = str(e)
         tb = traceback.format_exc()

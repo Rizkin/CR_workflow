@@ -24,13 +24,13 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-from token_usage import record_openrouter_usage
+from llm_client import LlmError, LlmRateLimitError, chat as llm_chat, default_model
 
 load_dotenv()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5").strip()
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_MODEL = default_model()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -69,13 +69,81 @@ DESK_TAG = {row[0]: row[2] for row in DESKS}
 
 ASSET_CLASSES = {
     "rates-fi",
+    "rates",
     "fx",
+    "equity",
     "equities",
+    "credit",
+    "commodities",
     "ag-commodities",
     "energy",
     "metals",
     "crypto",
+    "vol",
     "none",
+}
+
+REGIONS = ["US", "EU", "CN", "IN", "JP", "EM", "global", "none"]
+ASSETS = ["rates", "fx", "equity", "credit", "commodities", "crypto", "vol", "none"]
+
+SEGMENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string"},
+                    "title": {"type": "string"},
+                    "url": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+                "required": ["source", "title", "url", "text"],
+            },
+        }
+    },
+    "required": ["items"],
+}
+
+ENRICH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "headline": {"type": "string"},
+        "bullets": {"type": "array", "items": {"type": "string"}},
+        "implication": {"type": "string"},
+        "region": {"type": "string", "enum": REGIONS},
+        "asset_class": {"type": "string", "enum": ASSETS},
+        "catalysts": {"type": "array", "items": {"type": "string"}},
+        "source": {"type": "string"},
+        "title": {"type": "string"},
+        "url": {"type": "string"},
+    },
+    "required": [
+        "headline",
+        "bullets",
+        "implication",
+        "region",
+        "asset_class",
+        "catalysts",
+        "source",
+        "title",
+        "url",
+    ],
+}
+
+SYNTH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "bluf": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 3,
+            "maxItems": 5,
+        },
+        "watch_ahead": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["bluf", "watch_ahead"],
 }
 CONVICTION_RANK = {"high": 0, "med": 1, "low": 2}
 
@@ -93,6 +161,9 @@ _YMD = re.compile(r"\b(\d{8})\b")
 _BOILERPLATE = re.compile(
     r"^(channel briefings?|daily analyst debrief|executive summary|"
     r"source:\s*youtube summarizer.*|"
+    # Per-video metadata lines from the summarizer prompt. If the digest LLM
+    # echoes one, it must never become a brief item of its own.
+    r"\**\s*(tags|entities)\s*\**\s*:.*|"
     r"\d+\s+channels?\b.*)$",
     re.I,
 )
@@ -402,72 +473,29 @@ def openrouter_chat(
     user: str,
     model: str,
     *,
-    max_tokens: int = 2000,
-    temperature: float = 0.0,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
     json_mode: bool = True,
+    format: dict | str | None = None,
 ) -> str:
-    """Chat completion with 429 backoff. Never logs secrets."""
-    if not OPENROUTER_API_KEY:
-        raise BriefError("OPENROUTER_API_KEY isn't set. Add it to .env.")
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "X-Title": "analyst-brief",
-    }
-    last_detail = ""
-    use_json = json_mode
-    for attempt in range(MAX_RETRIES + 1):
-        payload: dict = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if use_json:
-            payload["response_format"] = {"type": "json_object"}
-        try:
-            r = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=300)
-        except requests.RequestException as e:
-            last_detail = type(e).__name__
-            if attempt >= MAX_RETRIES:
-                break
-            _sleep_backoff("OpenRouter", attempt)
-            continue
-        if use_json and r.status_code == 400 and "response_format" in (r.text or "").lower():
-            log("OpenRouter rejected JSON response_format; retrying without it")
-            use_json = False
-            continue
-        if _is_rate_limited(r):
-            last_detail = f"HTTP {r.status_code}"
-            if attempt >= MAX_RETRIES:
-                break
-            _sleep_backoff("OpenRouter", attempt, r)
-            continue
-        if not r.ok:
-            raise BriefError(f"OpenRouter error ({r.status_code}): {r.text[:300]}")
-        data = r.json()
-        if "error" in data:
-            err = data["error"]
-            if isinstance(err, dict) and (
-                err.get("code") == 429 or "rate" in str(err.get("message", "")).lower()
-            ):
-                last_detail = "error.rate_limit"
-                if attempt >= MAX_RETRIES:
-                    break
-                _sleep_backoff("OpenRouter", attempt, r)
-                continue
-            raise BriefError(f"OpenRouter error: {err}")
-        record_openrouter_usage(data, model=model)
-        if REQUEST_DELAY_SECONDS:
-            time.sleep(REQUEST_DELAY_SECONDS)
-        return data["choices"][0]["message"]["content"].strip()
-    raise RateLimitError(
-        f"OpenRouter still rate-limited after {MAX_RETRIES + 1} attempts ({last_detail})"
-    )
+    """Chat completion with 429 backoff. Never logs secrets. Ollama by default."""
+    try:
+        text = llm_chat(
+            system,
+            user,
+            model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_mode=json_mode,
+            format=format,
+        )
+    except LlmRateLimitError as e:
+        raise RateLimitError(str(e)) from e
+    except LlmError as e:
+        raise BriefError(str(e)) from e
+    if REQUEST_DELAY_SECONDS:
+        time.sleep(REQUEST_DELAY_SECONDS)
+    return text
 
 
 def parse_json_object(text: str) -> dict:
@@ -492,58 +520,36 @@ def parse_json_object(text: str) -> dict:
     raise ValueError("no JSON object in model output")
 
 
-SEGMENT_SYSTEM = """You split one source section of a daily markets digest into discrete items.
-Return JSON only: {"items":[{"text":"<item text>"}]}
-Rules:
-- Never merge distinct digest items, videos, or topic titles into one item.
-- Bold lead-ins like **Topic:** or a standalone title line: exactly one item per lead-in/title.
-  Keep that title's full body with it. Do not sub-split unless the body is two unrelated theatres.
-- Unmarked consecutive prose: one item per paragraph. Split a paragraph only for a clean break
-  (e.g. Ukraine war vs Iran; gold vs a separate rates story). Do not glue paragraphs together.
-- Copy names, numbers, dates, tickers, and figures exactly. Do not invent, drop, or recalculate facts.
-- Do not compress or omit claims to make fewer items. Keep hedges (may, could, suggests).
-- If the section is empty or not usable, return {"items":[]}.
-- Do not add commentary. JSON object only."""
+SEGMENT_SYSTEM = """Split the digest into discrete items. One item per video. Use only the text given.
 
-ENRICH_SYSTEM = """You write a morning note for a macro / markets analyst-trader.
-Neutral analytic tone. Structured JSON only. Never invent data, prices, or dates.
-Preserve proper nouns, numbers, dates, and figures exactly. Keep hedges. If a claim is shaky, append (unverified).
-Conviction is signal strength and market relevance — not whether you agree with the source.
-Do not drop source facts to meet a length target. BLUF elsewhere ranks the day; your job is faithful item detail.
+- source: the section heading, copied exactly.
+- title: the video title if present, otherwise an empty string.
+- url: the URL or ID if present, otherwise an empty string.
+- text: that section's facts, compressed. No new claims.
+- Never merge two sources into one item. Never invent an item."""
 
-Return JSON: {"items":[{
-  "headline": "specific clause; keep names and figures; not a vague slogan",
-  "bullets": ["one bullet per distinct claim in the source; keep numbers/dates/names; cover the whole item start to finish — later statistics are not optional; more than 3 if the source has more claims, up to 16"],
-  "implication": "so what / trade view grounded in the source; include even if conviction is low when the source has a takeaway; else empty string",
-  "region": "slug: global | us | eu | russia-ukraine | mena | india | china | em | global-em | ...",
-  "asset_class": "rates-fi | fx | equities | ag-commodities | energy | metals | crypto | none",
-  "conviction": "high | med | low",
-  "desk": "geo | commodities | india | markets | cross-cutting",
-  "catalysts": [{"text":"event or trigger","date":"only if the source gave a date, else empty string"}]
-}]}
+ENRICH_SYSTEM = """Turn one item into a morning-note object. Use only item.text.
 
-Desk by CONTENT (not by source name):
-- geo: war, security, diplomacy, sanctions-as-strategy, great-power politics (Ukraine, Iran, NATO, China-Pakistan)
-- commodities: food, fertilizer, gold/silver technicals and bullion, oil, metals, ag
-- india: India domestic politics, public health, civic, brands, local economy/society
-- markets: rates, QE/YCC, FX, equities, ETF flows (not a gold-technicals note — those are commodities)
-- cross-cutting: overflow that does not fit the four desks
+- headline: one sentence, no hype.
+- bullets: 2-4 facts copied or compressed from the text.
+- implication: one sentence, only if the speaker stated a market or policy consequence. Otherwise the single word: none. Never infer one.
+- region: only if a region is named in the text, otherwise: none
+- asset_class: only if named, or obvious from a ticker or asset in the text, otherwise: none
+- catalysts: dated events already present in the text, otherwise an empty list.
+- Copy source, title and url from the item unchanged.
+- Never attach a year to a date unless that year appears in the text."""
 
-Low conviction = color, local, or low market signal: still keep the digest's key claims as bullets (do not collapse to a single stripped line). Implication may be empty if there is no takeaway.
-Use high for the day's market-moving reads (encirclement/war shock, food-security crisis, metal breakout with stated levels).
-Do not fabricate catalysts. Omit catalysts rather than guess dates.
-Do not calculate new figures. So-what may be a trade implication but must not introduce numbers or tickers absent from the item."""
+SYNTH_SYSTEM = """Rank a morning BLUF from enriched items. Use only the items. Never invent a fact, number or date.
 
-SYNTH_SYSTEM = """You rank a morning-note BLUF and list watch-ahead catalysts from already-enriched items.
-JSON only. Never invent facts, numbers, or dates. Use only the provided items.
-BLUF is an additive ranking at the top of the note — it does not replace item-level detail.
+bluf
+- 3 to 5 bullets, most material first, not source order.
+- Written for a macro and markets reader.
+- Keep the numbers, names and dates from the items when they are the point of the read.
+- Never attach a year that does not appear in the items.
 
-Return {"bluf":["3 to 5 ranked bullets, most important first"], "watch_ahead":["catalysts / triggers; include dates only if present in the items"]}
-BLUF: most important reads for a macro/markets analyst-trader. Rank by materiality, not source order.
-Keep material numbers, names, and dates from the items when they are the point of the read.
-Do not attach a year to a date unless that year already appears in the items.
-Watch ahead: dated events, deadlines, military/political triggers mentioned in items. If none, return {"watch_ahead":[]}.
-No dashboard, no extra markets, no new claims."""
+watch_ahead
+- Dated events, deadlines, votes, data releases, political or military triggers that appear in the items.
+- If there are none, return an empty list."""
 
 
 def _paragraphs(text: str) -> list[str]:
@@ -597,15 +603,37 @@ def deterministic_segment(raw_text: str) -> list[str]:
     return items or paras
 
 
-def _texts_from_segment_obj(obj: dict) -> list[str]:
+def none_sentinel(value: object) -> object:
+    """Convert the grammar-friendly string 'none' to None after parse."""
+    if isinstance(value, str) and value.strip().lower() == "none":
+        return None
+    return value
+
+
+def source_matches_heading(source: str, known: set[str]) -> bool:
+    s = (source or "").strip()
+    if not s:
+        return False
+    if s in known:
+        return True
+    low = {k.lower() for k in known}
+    return s.lower() in low
+
+
+def _texts_from_segment_obj(obj: dict, *, known_headings: set[str] | None = None) -> list[str]:
     items = obj.get("items")
     if not isinstance(items, list):
         return []
     texts: list[str] = []
+    known = known_headings or set()
     for it in items:
         if isinstance(it, str) and it.strip():
             texts.append(it.strip())
         elif isinstance(it, dict):
+            src = str(it.get("source") or "").strip()
+            if known and src and not source_matches_heading(src, known):
+                log(f"Dropping segmented item with unknown source {src!r}")
+                continue
             t = str(it.get("text") or it.get("item") or it.get("content") or "").strip()
             if t:
                 texts.append(t)
@@ -633,9 +661,16 @@ def segment_section(section: DigestSection, model: str) -> list[str]:
         f"{section.raw_text}"
     )
     try:
-        raw = openrouter_chat(SEGMENT_SYSTEM, user, model, max_tokens=4000, temperature=0.0)
+        raw = openrouter_chat(
+            SEGMENT_SYSTEM,
+            user,
+            model,
+            max_tokens=400,
+            temperature=0.0,
+            format=SEGMENT_SCHEMA,
+        )
         obj = parse_json_object(raw)
-        texts = _texts_from_segment_obj(obj)
+        texts = _texts_from_segment_obj(obj, known_headings={section.name})
     except (BriefError, ValueError, json.JSONDecodeError) as e:
         log(f"Segmentation JSON failed for {section.name}: {e}; using deterministic split")
         return det
@@ -692,38 +727,48 @@ def fallback_item_from_text(source: str, text: str) -> dict | None:
 
 def _parse_enrich_rows(raw: str) -> list[dict]:
     obj = parse_json_object(raw)
+    if isinstance(obj.get("headline"), str):
+        return [obj]
     rows = obj.get("items")
     if not isinstance(rows, list):
-        raise ValueError("no items list")
+        raise ValueError("no enrich object")
     return [row for row in rows if isinstance(row, dict)]
 
 
-def _enrich_one(source: str, src_text: str, model: str) -> list[dict]:
+def _enrich_one(source: str, src_text: str, model: str, *, known_headings: set[str] | None = None) -> list[dict]:
     user = (
         f"Source name: {source}\n"
-        "Enrich this one ITEM. Return JSON {\"items\":[...]} covering this item only. "
-        "If the source block contains several distinct stories (e.g. a border talk, a "
-        "corporate fight, and a gold-lending note), you may return more than one object — "
-        "but only for claims in THIS block. Do not invent a new story. "
-        "Keep every distinct claim, number, date, and proper noun.\n\n"
+        "Enrich this one ITEM. Cover this item only.\n\n"
         f"ITEM:\n{src_text}"
     )
-    raw = openrouter_chat(ENRICH_SYSTEM, user, model, max_tokens=8000, temperature=0.0)
+    raw = openrouter_chat(
+        ENRICH_SYSTEM,
+        user,
+        model,
+        max_tokens=400,
+        temperature=0.0,
+        format=ENRICH_SCHEMA,
+    )
     rows = _parse_enrich_rows(raw)
     out: list[dict] = []
+    known = known_headings or {source}
     for row in rows[:6]:
+        src = str(row.get("source") or source).strip()
+        if src and not source_matches_heading(src, known):
+            log(f"Dropping enriched item with unknown source {src!r}")
+            continue
         cleaned = normalize_item(row, source=source, source_text=src_text)
         if cleaned:
             out.append(cleaned)
     return out
 
 
-def enrich_items(source: str, item_texts: list[str], model: str) -> list[dict]:
+def enrich_items(source: str, item_texts: list[str], model: str, *, known_headings: set[str] | None = None) -> list[dict]:
     out: list[dict] = []
     for i, src_text in enumerate(item_texts, 1):
         kept: list[dict] = []
         try:
-            kept = _enrich_one(source, src_text, model)
+            kept = _enrich_one(source, src_text, model, known_headings=known_headings)
         except (BriefError, ValueError, json.JSONDecodeError) as e:
             log(f"Enrichment JSON failed for {source} item {i}: {e}")
         if not kept:
@@ -793,12 +838,16 @@ def normalize_desk(value: object) -> str:
 
 
 def normalize_asset(value: object) -> str:
+    value = none_sentinel(value)
+    if value is None:
+        return "none"
     s = slugify(str(value or ""), default="none")
     aliases = {
         "rates": "rates-fi",
         "fi": "rates-fi",
         "fixed-income": "rates-fi",
         "bonds": "rates-fi",
+        "credit": "rates-fi",
         "fx-currency": "fx",
         "currency": "fx",
         "equity": "equities",
@@ -806,10 +855,12 @@ def normalize_asset(value: object) -> str:
         "ag": "ag-commodities",
         "agriculture": "ag-commodities",
         "food": "ag-commodities",
+        "commodities": "metals",
         "oil": "energy",
         "gas": "energy",
         "gold": "metals",
         "silver": "metals",
+        "vol": "none",
         "n/a": "none",
         "na": "none",
         "null": "none",
@@ -819,12 +870,18 @@ def normalize_asset(value: object) -> str:
 
 
 def normalize_region(value: object) -> str:
+    value = none_sentinel(value)
+    if value is None:
+        return "none"
     s = slugify(str(value or ""), default="global")
     aliases = {
         "usa": "us",
         "united-states": "us",
         "america": "us",
         "europe": "eu",
+        "cn": "china",
+        "in": "india",
+        "jp": "japan",
         "ukraine": "russia-ukraine",
         "russia": "russia-ukraine",
         "uk": "eu",
@@ -840,11 +897,32 @@ def normalize_region(value: object) -> str:
     return aliases.get(s, s) or "global"
 
 
+def derive_desk(*, asset_class: str, region: str, text: str) -> str:
+    t = (text or "").lower()
+    if region == "india" or "india" in t or "rbi" in t or "rupee" in t:
+        return "india"
+    if any(k in t for k in ("war", "ukraine", "iran", "nato", "sanction", "military", "hamas", "israel")):
+        return "geo"
+    if asset_class in {"metals", "energy", "ag-commodities", "commodities"}:
+        return "commodities"
+    if asset_class in {"rates-fi", "fx", "equities", "crypto", "rates", "equity", "credit"}:
+        return "markets"
+    return "cross-cutting"
+
+
+def derive_conviction(text: str, asset_class: str) -> str:
+    t = (text or "").lower()
+    if any(k in t for k in ("invasion", "default", "breakout", "emergency", "halt", "encircle")):
+        return "high"
+    if any(k in t for k in ("local", "civic", "brand", "celebrity")):
+        return "low"
+    return "med"
+
+
 def normalize_item(row: dict, *, source: str, source_text: str) -> dict | None:
     headline = clip_words(str(row.get("headline") or "").strip(), HEADLINE_MAX_WORDS)
     if not headline:
         return None
-    conviction = normalize_conviction(row.get("conviction"))
     bullets_raw = row.get("bullets") or []
     if isinstance(bullets_raw, str):
         bullets_raw = [bullets_raw]
@@ -860,7 +938,12 @@ def normalize_item(row: dict, *, source: str, source_text: str) -> dict | None:
         else:
             return None
     bullets = bullets[:MAX_BULLETS]
-    implication = clip_words(str(row.get("implication") or "").strip(), IMPLICATION_MAX_WORDS)
+    impl_raw = none_sentinel(row.get("implication"))
+    implication = clip_words(str(impl_raw or "").strip(), IMPLICATION_MAX_WORDS)
+    region = normalize_region(row.get("region"))
+    asset_class = normalize_asset(row.get("asset_class"))
+    desk = derive_desk(asset_class=asset_class, region=region, text=source_text)
+    conviction = derive_conviction(source_text, asset_class)
     catalysts = []
     raw_c = row.get("catalysts") or []
     if isinstance(raw_c, dict):
@@ -878,10 +961,10 @@ def normalize_item(row: dict, *, source: str, source_text: str) -> dict | None:
         "headline": headline,
         "bullets": bullets,
         "implication": implication,
-        "region": normalize_region(row.get("region")),
-        "asset_class": normalize_asset(row.get("asset_class")),
+        "region": region,
+        "asset_class": asset_class,
         "conviction": conviction,
-        "desk": normalize_desk(row.get("desk")),
+        "desk": desk,
         "source": source,
         "src_slug": slugify_source(source),
         "catalysts": catalysts,
@@ -912,7 +995,14 @@ def synthesize_bluf_watch(items: list[dict], tldr: str, model: str) -> tuple[lis
         f"{json.dumps(compact, ensure_ascii=False)}"
     )
     try:
-        raw = openrouter_chat(SYNTH_SYSTEM, user, model, max_tokens=1600, temperature=0.0)
+        raw = openrouter_chat(
+            SYNTH_SYSTEM,
+            user,
+            model,
+            max_tokens=400,
+            temperature=0.0,
+            format=SYNTH_SCHEMA,
+        )
         obj = parse_json_object(raw)
     except (BriefError, ValueError, json.JSONDecodeError) as e:
         log(f"BLUF synthesis failed ({e}); ranking from high-conviction items")
@@ -1103,7 +1193,12 @@ def run_pipeline(digest_path: Path, *, model: str, date_override: str | None = N
         if not texts:
             continue
         log(f"Enriching section: {section.name}")
-        enriched = enrich_items(section.name, texts, model)
+        enriched = enrich_items(
+            section.name,
+            texts,
+            model,
+            known_headings={s.name for s in parsed.sections},
+        )
         log(f"  kept {len(enriched)} item(s)")
         all_items.extend(enriched)
 

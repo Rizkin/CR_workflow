@@ -5,30 +5,37 @@ yt_summarize.py - YouTube video summarizer.
 Pipeline:
   1. Fetch captions via youtube-transcript-api (fast, free). HTTP 429 / IpBlocked is
      retried with backoff (not treated as "no captions"), then yt-dlp .vtt subtitles.
-  2. If captions are still rate-limited, Groq Whisper is last resort when GROQ_API_KEY
-     is set; otherwise that video fails with a rate-limit error. Truly missing captions
-     still fall through to Groq or OpenRouter speech-to-text.
-  3. Summarize the transcript with an OpenRouter model (concise TL;DR + key points).
+  2. If captions are still rate-limited or missing, Whisper: local faster-whisper first,
+     then Groq if GROQ_API_KEY is set, then OpenRouter STT if a key exists. A 429 with
+     no STT provider fails that video as rate-limited (not "no captions").
+  3. Summarize the transcript with Ollama (qwen3.5:2b by default; OpenRouter optional
+     fallback) — concise TL;DR + key points.
   4. Deliver to Telegram (auto-split for the 4096-char limit) and save a local .md copy.
   5. After `--channels FILE`, if at least one video was newly summarized, also build a
-     combined daily digest (markdown + Word). The daily job sends only the analyst brief
-     via Telegram sendDocument — not the digest .docx/.md. Per-video messages stay off
-     on `--channels` / orchestrated runs.
+     combined daily digest (markdown + Word). Channel runs serialize GPU: all captions,
+     then all Whisper, then unload Whisper, then all Ollama. The daily job sends only
+     the analyst brief via Telegram sendDocument — not the digest .docx/.md.
 
 A channel URL (@handle, /channel/, /c/, /user/) lists recent uploads and summarizes
-each video from the last N days (default 1, UTC rolling). `--ist-yesterday` / `--date`
-use an IST calendar-day window instead (the daily 7:00 a.m. job). `--channels FILE`
-runs that for many channels, one folder per channel, skipping videos already saved.
-Videos longer than 90 minutes (configurable) are skipped before captions/Whisper/OpenRouter.
+each video from the last N days (default 1, UTC rolling). A playlist URL
+(`/playlist?list=ID`) is listed the same way and filtered on the same upload-date
+window, so a playlist contributes nothing on days its videos were not published;
+its summaries go to `summaries/<Playlist Title>/`. A watch URL that carries `&list=`
+is still a single video. `--ist-yesterday` / `--date` use IST calendar days instead
+(the daily 7:00 a.m. job): `--days` calendar days ending with the content day.
+`--channels FILE` runs that for many sources, one folder per source, skipping videos
+already saved (including ones already summarized under another source's folder).
+Videos longer than 90 minutes (configurable) are skipped before captions/Whisper/LLM.
 `--digest` rebuilds the combined digest from on-disk summaries in that same day window.
 `--digest-docx` rebuilds only the Word file from an existing `digest_YYYYMMDD.md`
-(no OpenRouter / no re-summarization).
+(no LLM / no re-summarization).
 
 Usage:
     python yt_summarize.py "https://www.youtube.com/watch?v=VIDEO_ID"
     python yt_summarize.py VIDEO_ID --no-telegram
     python yt_summarize.py VIDEO_ID --model google/gemini-2.5-flash
     python yt_summarize.py "https://www.youtube.com/@TheDuran" --days 1 --no-telegram
+    python yt_summarize.py "https://www.youtube.com/playlist?list=PLxxxx" --days 1
     python yt_summarize.py --channels channels.txt --days 1 --no-telegram
     python yt_summarize.py --digest --days 1
     python yt_summarize.py --digest --channels channels.txt --ist-yesterday
@@ -53,6 +60,7 @@ import sys
 import tempfile
 import time
 import traceback
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -60,15 +68,26 @@ import requests
 from dotenv import load_dotenv
 
 from token_usage import (
+    DEFAULT_LOOKBACK_DAYS,
     IST,
     as_ist,
     in_ist_window,
+    ist_content_days,
     ist_content_window,
     ist_yesterday_window,
     parse_iso_date,
-    record_openrouter_usage,
 )
 from error_log import append_runtime_error, record_job_failure
+from llm_client import (
+    LlmError,
+    LlmRateLimitError,
+    chat as llm_chat,
+    default_model as llm_default_model,
+)
+from postprocess import MAX_TAGS as POST_MAX_TAGS
+from postprocess import apply_summary_guard
+from transcript_filter import filter_transcript
+import whisper_local
 
 load_dotenv()
 
@@ -77,6 +96,7 @@ load_dotenv()
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_MODEL = llm_default_model()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip()
@@ -90,9 +110,28 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 # Words per chunk before switching from single-pass to map-reduce summarization.
-# ~14k words is roughly ~18k tokens: comfortably inside a 128k-context model, and
-# small enough that a very long podcast is covered evenly instead of "lost in the middle".
+# Cloud models keep the older 14k-word cutoff. Local qwen3.5:2b chunks earlier
+# (3500) because long-span reasoning quality on a 2B is the constraint, not KV.
 MAX_WORDS_SINGLE_PASS = int(os.getenv("MAX_WORDS_SINGLE_PASS", "14000"))
+OLLAMA_MAX_WORDS_SINGLE_PASS = int(os.getenv("OLLAMA_MAX_WORDS_SINGLE_PASS", "3500"))
+CHUNK_TARGET_WORDS = int(os.getenv("CHUNK_TARGET_WORDS", "1800"))
+CHUNK_OVERLAP_WORDS = int(os.getenv("CHUNK_OVERLAP_WORDS", "150"))
+CHUNK_MIN_TAIL_RATIO = float(os.getenv("CHUNK_MIN_TAIL_RATIO", "0.40"))
+DIGEST_MAX_WORDS_SINGLE_PASS = int(os.getenv("DIGEST_MAX_WORDS_SINGLE_PASS", "3500"))
+MAX_KEY_POINTS_SINGLE = int(os.getenv("MAX_KEY_POINTS_SINGLE", "10"))
+MAX_KEY_POINTS_LONG = int(os.getenv("MAX_KEY_POINTS_LONG", "12"))
+CHUNK_BULLETS_MIN = 3
+CHUNK_BULLETS_MAX = 8
+# When a hard word cut would land mid-sentence, snap to the nearest . ? ! inside
+# this many words of the target.
+CHUNK_SENTENCE_SNAP_WORDS = 80
+TIMESTAMP_GAP_SECONDS = 2.0
+
+# Cap for the FINAL_SYSTEM summary. Tags/Entities are the last lines emitted, so a
+# truncated long-interview summary loses exactly those fields. ~20 bullets plus
+# TL;DR, Tags, and Entities lands near 1200, so the old default had no headroom.
+# This is a ceiling, not a target: short summaries stop early and cost nothing.
+SUMMARY_MAX_TOKENS = int(os.getenv("SUMMARY_MAX_TOKENS", "2000"))
 
 # Audio is split into segments this long (seconds) before Whisper, so each file
 # stays far under Groq's upload limit even for a multi-hour video.
@@ -104,30 +143,110 @@ TELEGRAM_CAPTION_LIMIT = 1024  # sendDocument caption cap.
 # Fetch upload dates in this many videos per yt-dlp call.
 CHANNEL_DATE_BATCH = 10
 
+# Compact template-first prompt for qwen3.5:2b. Validator/repair/provenance
+# in postprocess.py own format, promo drops, and number copying.
 FINAL_SYSTEM = (
-    "You are an expert video summarizer. Produce a faithful, concise summary in English "
-    "using EXACTLY this format:\n\n"
-    "TL;DR: <2-4 sentences capturing the core message>\n\n"
+    "You write a summary of a video from a messy auto-transcript. English only. Use only this transcript.\n"
+    "\n"
+    "OUTPUT EXACTLY THIS SHAPE. No title, no preamble, no extra sections.\n"
+    "\n"
+    "TL;DR: <2-3 sentences: what the talk is about and the speaker's conclusion.>\n"
     "Key points:\n"
-    "- <6-12 bullets covering the main arguments, claims, evidence, notable figures/numbers, "
-    "predictions, and recommendations>\n\n"
-    "Rules: preserve specific numbers, names, and concrete claims; no filler or repetition; "
-    "do not invent anything not supported by the transcript; plain text only (no markdown "
-    "beyond the '- ' bullets)."
+    "- <one idea>\n"
+    "- <one idea>\n"
+    "Tags: <lowercase hyphenated topics, comma-separated>\n"
+    "Entities: <names of people, companies, tickers, products, places, comma-separated>\n"
+    "\n"
+    "EXAMPLE OF A CORRECT OUTPUT\n"
+    "\n"
+    "TL;DR: A macro strategist argues the Fed will hold through Q3 because services inflation is sticky. He expects the long end to sell off before any cut.\n"
+    "Key points:\n"
+    "- He says core services inflation ran 4.1% year over year and calls the decline stalled.\n"
+    "- He argues the Fed will not cut before September, though he notes the market prices two cuts.\n"
+    "- Citing a 2024 BIS paper, he says term premium is rebuilding and expects 10s to reach 5%.\n"
+    "Tags: monetary-policy, inflation, treasury-yields, term-premium, interview\n"
+    "Entities: Federal Reserve, BIS, Jerome Powell\n"
+    "\n"
+    "BULLETS\n"
+    "- One idea per bullet, 1-2 sentences.\n"
+    "- Order by the video's sequence, not by importance.\n"
+    "- Attribute, never assert: \"He argues...\", \"She cites...\". Keep hedges: might, expects, roughly.\n"
+    "- Copy numbers, dates, tickers and names exactly as spoken. Do not round, convert or correct.\n"
+    "- If two speakers disagree, say who holds which view.\n"
+    "- If a word or number is garbled, write [unclear] or leave it out. Never guess a name or a number.\n"
+    "- Keep any disclosure of a position, holding or payment. One bullet.\n"
+    "\n"
+    "DELETE. Never a bullet, tag or entity:\n"
+    "ads, sponsors, \"brought to you by\", product pitches, subscribe, like, bell, Patreon, Discord, merch, newsletter, course sales, discount codes, giveaways, \"link in description\", welcome-backs, outros, episode numbers, recaps of last time, \"watch my other videos\".\n"
+    "\n"
+    "TAGS\n"
+    "Subject matter discussed at length. Lowercase, hyphens for multi-word, singular. No sentiment. No meta words: video, summary, news, technology, business. Optional last tag if the format is obvious: interview, lecture, tutorial, panel, earnings-call, product-demo.\n"
+    "\n"
+    "ENTITIES\n"
+    "Copy names exactly as they appear. Do not expand tickers or abbreviations. Skip names that appear only in ads. A topic like \"gold\" or \"inflation\" is a tag, not an entity. If there are no named entities, write the single word: none\n"
+    "\n"
+    "If the transcript is empty or cut off, still use the template, then add one final line:\n"
+    "NOTE: partial transcript\n"
+    "\n"
+    "Stop after Entities."
+)
+
+# Map step. Bullets only — reduce owns the template. Avoid the output labels
+# TL;DR / Tags / Entities so a 2B does not emit them here.
+CHUNK_SYSTEM = (
+    "Extract bullets from THIS PART ONLY of a video transcript. English. The transcript is auto-generated and contains ASR errors.\n"
+    "\n"
+    "Output bullets only. No title line, no tags line, no entities line, no preamble, no closing.\n"
+    "\n"
+    "- One idea per bullet, 1-2 sentences.\n"
+    "- Order by this part's sequence.\n"
+    "- Attribute, never assert. Keep hedges.\n"
+    "- Copy numbers, dates, names and tickers exactly. Do not round or correct.\n"
+    "- Garbled words: write [unclear] or leave out. Never guess.\n"
+    "- Add nothing that is not in this part.\n"
+    "- Keep any disclosure of a position, holding or payment.\n"
+    "\n"
+    "DELETE: ads, sponsors, subscribe, like, Patreon, merch, newsletter, course pitches, discount codes, intros, outros, episode recaps."
+)
+
+# Reduce-step user prefix. System prompt stays FINAL_SYSTEM.
+# Blocks labelled exactly --- Chunk {i} of {n} ---.
+REDUCE_USER_PREFIX = (
+    "The blocks below are notes already extracted from consecutive parts of ONE video. "
+    "They are notes, not the answer, and not a transcript.\n"
+    "\n"
+    "Merge them into ONE summary in the required template: one TL;DR, one Key points list "
+    "in video order, one Tags line, one Entities line. Merge duplicates. Drop any leftover "
+    "ads or self-promotion. Add no fact that is not in the notes.\n\n"
 )
 
 DIGEST_SYSTEM = (
-    "You are combining already-written YouTube video summaries into one daily digest. "
-    "Produce a faithful, concise digest in English using EXACTLY this structure:\n\n"
-    "TL;DR: <3-6 sentences capturing the most important themes and claims across all videos>\n\n"
-    "Then one short section per channel (only channels present in the notes), each starting with:\n"
-    "## <Channel name>\n"
-    "<A short paragraph and/or 3-8 bullets covering that channel's videos. "
-    "Name the video when it helps; keep the section brief.>\n\n"
-    "Rules: start directly with TL;DR: (no document title, date heading, or preamble); "
-    "use only information in the notes; do not invent claims, numbers, names, dates, or "
-    "events; preserve specific numbers, names, and concrete claims; English only; no filler or "
-    "repetition; do not add videos or channels that are not in the notes."
+    "Combine already-written video summaries into one daily digest. Use only these notes. "
+    "Invent nothing: no claims, numbers, names, dates, videos or sources.\n"
+    "\n"
+    "OUTPUT EXACTLY:\n"
+    "\n"
+    "TL;DR: <3-5 sentences. Themes and concrete claims that appear in more than one source, "
+    "plus any single-source claim that carries a number, a date or a named actor.>\n"
+    "\n"
+    "## <source name, copied exactly>\n"
+    "- <bullet from that source only>\n"
+    "- <bullet from that source only>\n"
+    "\n"
+    "RULES\n"
+    "- First line is TL;DR:\n"
+    "- One section per SOURCE value in the notes. The heading is that string copied exactly. "
+    "Never replace it with a video's uploader name.\n"
+    "- Only sources that appear in the notes.\n"
+    "- 3-6 bullets per source. Name the video title when one source has more than one video.\n"
+    "- Keep numbers, names, tickers and dates as written.\n"
+    "- English. No document title, no date heading, no preamble, no closing.\n"
+    "- Stop after the last source section."
+)
+
+DIGEST_MAP_USER_PREFIX = (
+    "Below are partial digests from consecutive subsets. Merge into ONE digest: "
+    "one TL;DR and one section per source. Merge duplicate sources. Add no videos and no claims.\n\n"
 )
 
 _DIGEST_FILE = re.compile(r"^digest_\d{8}\.(md|docx)$", re.I)
@@ -143,6 +262,52 @@ _YT_URL_ID = re.compile(
     r"(?:youtu\.be/|youtube\.com/(?:watch\?v=|v/|embed/|shorts/|live/)|v=)([A-Za-z0-9_-]{11})"
 )
 
+# The header `save_summary_from_transcript` prepends to every saved summary: the
+# 🎬 title/byline line, the watch URL, and `(summary via {source})`.
+SUMMARY_HEADER_LINES = 3
+_HEADER_TITLE_LINE = re.compile("^\U0001f3ac")
+_HEADER_URL_LINE = re.compile(r"^(?:https?://)?(?:www\.|m\.)?(?:youtu\.be/|youtube\.com/)", re.I)
+_HEADER_SOURCE_LINE = re.compile(r"^\(summary via\b[^)]*\)$", re.I)
+
+# Section labels of the FINAL_SYSTEM contract, tolerant of bold markers.
+_TLDR_LINE = re.compile(r"^\**\s*TL;DR\s*\**\s*:", re.I)
+_KEY_POINTS_LINE = re.compile(r"^\**\s*Key\s+points\b", re.I)
+_TAGS_LINE = re.compile(r"^\**\s*Tags\s*\**\s*:\s*(.*)$", re.I)
+_ENTITIES_LINE = re.compile(r"^\**\s*Entities\s*\**\s*:\s*(.*)$", re.I)
+_NOTE_LINE = re.compile(r"^\**\s*NOTE\s*\**\s*:", re.I)
+_BULLET_LINE = re.compile(r"^\s*[-*\u2022]\s+")
+
+MAX_TAGS = POST_MAX_TAGS
+
+# Self-promo bullets the local model keeps emitting despite the prompt. Each pattern
+# has to be unambiguous on its own: a false positive silently deletes real content,
+# which is far worse than leaving one outro bullet in.
+_SELF_PROMO_BULLET = tuple(
+    re.compile(p, re.I)
+    for p in (
+        r"\blike,?\s+(and\s+)?subscribe\b",
+        r"\bsubscrib\w*\s+to\s+(the|our|my|this|his|her|their)\s+\w*\s*channel\b",
+        r"\bhit\s+(the\s+)?(like|bell|subscribe)\b",
+        r"\b(ring|smash|click)\s+(the\s+)?(bell|like)\b",
+        r"\bnotification\s+bell\b",
+        r"\bpatreon\b",
+        r"\bbuy\s*me\s*a\s*coffee\b",
+        r"\bjoin\s+(the|our|my|his|her|their)\s+(discord|telegram|community|patreon)\b",
+        r"\bmerch(andise)?\b",
+        r"\blinks?\s+(are\s+)?in\s+the\s+(description|bio|comments)\b",
+        r"\b(my|our|his|her|their)\s+other\s+videos?\b",
+        r"\bstart(ed|ing)\s+(this|their|his|her|my|the)\s+(own\s+)?(youtube\s+)?channel\b",
+        r"\b(talk|talking|speak|speaking)\s+about\s+(this|that|it)\s+again\b",
+        r"\bsee\s+you\s+(next\s+time|again|in\s+the\s+next)\b",
+        r"\bthanks?\s+(you\s+)?for\s+watching\b",
+        r"\b(discount|promo|coupon)\s+code\b",
+    )
+)
+
+# Never let the self-promo filter gut a summary: if it wants this much of the
+# bullet list, the patterns are matching content, so keep everything and say so.
+_SELF_PROMO_MAX_SHARE = 0.30
+
 
 class SummarizerError(Exception):
     """Any expected, user-facing failure."""
@@ -154,6 +319,25 @@ class RateLimitError(SummarizerError):
 
 class CaptionRateLimitError(RateLimitError):
     """YouTube timedtext 429 / IpBlocked after retries and yt-dlp subtitle fetch."""
+
+
+@dataclass
+class VideoJob:
+    """One video in a phased channel/daily run (captions → Whisper → summarize)."""
+
+    video_id: str
+    channel_url: str
+    channel_dir: Path
+    title_hint: str = ""
+    upload_dt: datetime | None = None
+    duration_s: int | None = None
+    notify_telegram: bool = True
+    transcript: str = ""
+    source: str = ""
+    needs_whisper: bool = False
+    failed: str = ""
+    saved_path: Path | None = None
+    meta: dict = field(default_factory=dict)
 
 
 def _configure_stdio() -> None:
@@ -205,7 +389,7 @@ CHANNEL_INSPECT_LIMIT = max(1, _env_int("CHANNEL_INSPECT_LIMIT", 40))
 # Sequential pacing — never parallelize OpenRouter / Groq / YouTube calls.
 # 15s default: a 14-video morning batch at 4s was enough to trip timedtext 429 / IpBlocked.
 REQUEST_DELAY_SECONDS = max(0.0, _env_float("REQUEST_DELAY_SECONDS", 15.0))
-CHANNEL_DELAY_SECONDS = max(0.0, _env_float("CHANNEL_DELAY_SECONDS", 15.0))
+CHANNEL_DELAY_SECONDS = max(0.0, _env_float("CHANNEL_DELAY_SECONDS", 10.0))
 # Sleep before each caption API in a channel batch. Unset → same as REQUEST_DELAY_SECONDS.
 CAPTION_DELAY_SECONDS = max(
     0.0,
@@ -218,7 +402,90 @@ CAPTION_BACKOFF_MIN = max(1.0, _env_float("CAPTION_BACKOFF_MIN_SECONDS", 15.0))
 CAPTION_BACKOFF_MAX = max(CAPTION_BACKOFF_MIN, _env_float("CAPTION_BACKOFF_MAX_SECONDS", 120.0))
 # Skip videos longer than this (seconds = minutes * 60). Unknown duration is not skipped.
 MAX_VIDEO_MINUTES = max(1, _env_int("MAX_VIDEO_MINUTES", 90))
-DEFAULT_LOOKBACK_DAYS = 1
+# DEFAULT_LOOKBACK_DAYS is defined in token_usage so the IST window helpers and the
+# --days default cannot drift apart. Default 1 day.
+
+
+def effective_max_words_single_pass() -> int:
+    from llm_client import active_backend
+
+    if active_backend() == "ollama":
+        return max(500, OLLAMA_MAX_WORDS_SINGLE_PASS)
+    return max(500, MAX_WORDS_SINGLE_PASS)
+
+
+def bullet_target(word_count: int, *, reduce: bool = False) -> int:
+    """Inject a single integer. A 2B cannot judge duration from an unpunctuated transcript."""
+    minutes = (word_count or 0) / 130.0
+    if minutes < 8:
+        n = 4
+    elif minutes < 20:
+        n = 6
+    elif minutes < 45:
+        n = 8
+    else:
+        n = MAX_KEY_POINTS_LONG if reduce else MAX_KEY_POINTS_SINGLE
+    if reduce:
+        return min(MAX_KEY_POINTS_LONG, max(n, 8 if minutes >= 45 else n))
+    return n
+
+
+def single_pass_user(title: str, channel: str, n_bullets: int, transcript: str) -> str:
+    return (
+        f"Video title: {title}\n"
+        f"Channel: {channel}\n"
+        f"Write exactly {n_bullets} bullets and at most {MAX_TAGS} tags.\n"
+        f"\n"
+        f"Transcript:\n{transcript}"
+    )
+
+
+def reduce_user(title: str, channel: str, n_bullets: int, chunk_blocks: str) -> str:
+    return (
+        f"Video title: {title}\n"
+        f"Channel: {channel}\n"
+        f"Write exactly {n_bullets} bullets and at most {MAX_TAGS} tags.\n"
+        f"\n"
+        f"{REDUCE_USER_PREFIX}"
+        f"{chunk_blocks}"
+    )
+
+
+def finalize_summary(body: str, source_text: str, *, origin: str = "", retry_fn=None) -> str:
+    n = bullet_target(len((source_text or "").split()))
+    guarded = apply_summary_guard(
+        body,
+        source_text,
+        n,
+        retry_fn=retry_fn,
+        log=lambda m: log(f"WARNING {m}"),
+    )
+    return normalize_summary_body(guarded, origin=origin)
+
+
+def chat(
+    system: str,
+    user: str,
+    model: str,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    json_mode: bool = False,
+    format: dict | str | None = None,
+) -> str:
+    try:
+        return llm_chat(
+            system,
+            user,
+            model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_mode=json_mode,
+            format=format,
+        )
+    except LlmRateLimitError as e:
+        raise RateLimitError(str(e)) from e
+    except LlmError as e:
+        raise SummarizerError(str(e)) from e
 
 
 # --------------------------------- helpers ---------------------------------- #
@@ -238,16 +505,55 @@ def extract_video_id(url_or_id: str) -> str:
 
 
 def is_channel_target(url_or_id: str) -> bool:
-    """True for channel URLs / @handles; false for watch URLs and raw video IDs."""
+    """True for channel URLs / @handles; false for watch URLs, playlists, raw video IDs."""
     s = url_or_id.strip()
+    if is_playlist_target(s):
+        return False
     if re.fullmatch(r"@[A-Za-z0-9._-]+", s):
         return True
     lower = s.lower()
     return any(token in lower for token in ("/@", "/channel/", "/c/", "/user/"))
 
 
+def is_playlist_target(url_or_id: str) -> bool:
+    """True only for a /playlist?list=ID URL.
+
+    A watch URL that merely carries `&list=` is a single video: YouTube adds that
+    param whenever a video is opened from a playlist, and treating it as a playlist
+    would silently summarize dozens of unrelated videos.
+    """
+    return playlist_id(url_or_id) is not None
+
+
+def playlist_id(url_or_id: str) -> str | None:
+    """Playlist id from a /playlist?list=ID URL, else None."""
+    s = url_or_id.strip()
+    if not re.search(r"(?:^|[./])youtube\.com/playlist\b", s, re.I):
+        return None
+    m = re.search(r"[?&]list=([A-Za-z0-9_-]+)", s)
+    return m.group(1) if m else None
+
+
+def playlist_url(url_or_id: str) -> str:
+    """Canonical playlist URL for yt-dlp (drops index/&v= noise)."""
+    pid = playlist_id(url_or_id)
+    if not pid:
+        raise SummarizerError(f"Not a playlist URL: {url_or_id!r}")
+    return f"https://www.youtube.com/playlist?list={pid}"
+
+
+def is_listing_target(url_or_id: str) -> bool:
+    """True for anything that lists many videos: a channel or a playlist."""
+    return is_channel_target(url_or_id) or is_playlist_target(url_or_id)
+
+
 def channel_videos_tab_url(url_or_handle: str) -> str:
     s = url_or_handle.strip()
+    if is_playlist_target(s):
+        # Stripping the query would leave youtube.com/playlist/videos, which 404s.
+        raise SummarizerError(
+            f"Playlist URL must be listed directly, not via a /videos tab: {url_or_handle!r}"
+        )
     if re.fullmatch(r"@[A-Za-z0-9._-]+", s):
         s = f"https://www.youtube.com/{s}"
     s = s.split("?")[0].split("#")[0].rstrip("/")
@@ -277,8 +583,16 @@ def norm_key(name: str) -> str:
 
 
 def channel_slug(url_or_handle: str) -> str:
-    """Folder name from @handle / URL; falls back to a sanitized remnant."""
+    """Folder name from @handle / URL; falls back to a sanitized remnant.
+
+    For a playlist this is only the offline fallback (the playlist id). The real
+    folder is named after the playlist title, which needs a yt-dlp lookup —
+    see `playlist_folder_name` and the `.playlist.json` marker.
+    """
     s = url_or_handle.strip()
+    pid = playlist_id(s)
+    if pid:
+        return sanitize_folder_name(pid)
     if re.fullmatch(r"@[A-Za-z0-9._-]+", s):
         return sanitize_folder_name(s[1:])
     m = re.search(r"youtube\.com/@([^/?#]+)", s, re.I)
@@ -423,7 +737,7 @@ def _flat_channel_entries(videos_url: str, limit: int) -> list[dict]:
     ])
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[-800:]
-        raise SummarizerError(f"yt-dlp failed to list channel videos:\n{err}")
+        raise SummarizerError(f"yt-dlp failed to list videos for {videos_url}:\n{err}")
     entries = []
     for line in proc.stdout.splitlines():
         line = line.strip()
@@ -476,23 +790,8 @@ def _fetch_upload_meta(video_ids: list[str]) -> dict[str, dict]:
     return out
 
 
-def list_recent_channel_videos(
-    url_or_handle: str,
-    days: int,
-    *,
-    window: tuple[datetime, datetime] | None = None,
-) -> list[dict]:
-    """Return videos from the channel /videos tab in a date window.
-
-    `window` is [start, end) compared in Asia/Kolkata (daily job).
-    Without `window`, keep the legacy UTC rolling `--days` lookback.
-    """
-    videos_url = channel_videos_tab_url(url_or_handle)
-    log(f"Listing channel videos from {videos_url} (inspecting up to {CHANNEL_INSPECT_LIMIT})")
-    entries = _flat_channel_entries(videos_url, CHANNEL_INSPECT_LIMIT)
-    if not entries:
-        raise SummarizerError(f"yt-dlp returned no videos for {videos_url}")
-
+def _log_listing_window(days: int, window: tuple[datetime, datetime] | None) -> datetime:
+    """Log the active window and return the UTC cutoff for the legacy `--days` path."""
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(days=days)
     if window is not None:
@@ -506,7 +805,10 @@ def list_recent_channel_videos(
             f"Date cutoff: {cutoff.strftime('%Y-%m-%d %H:%M:%S')} UTC "
             f"(now {now.strftime('%Y-%m-%d %H:%M:%S')} UTC, last {days} days)"
         )
+    return cutoff
 
+
+def _entry_ids_and_titles(entries: list[dict]) -> tuple[list[str], dict[str, str]]:
     ids: list[str] = []
     titles: dict[str, str] = {}
     for entry in entries:
@@ -515,7 +817,23 @@ def list_recent_channel_videos(
             continue
         ids.append(vid)
         titles[vid] = entry.get("title") or ""
+    return ids, titles
 
+
+def _match_videos_in_window(
+    ids: list[str],
+    titles: dict[str, str],
+    days: int,
+    window: tuple[datetime, datetime] | None,
+    cutoff: datetime,
+    *,
+    newest_first: bool,
+) -> list[dict]:
+    """Fetch upload dates in batches and keep the entries inside the window.
+
+    `newest_first` lets a channel /videos listing stop at the first too-old video.
+    A playlist is in curator order, so every inspected entry must be checked.
+    """
     newest: dict | None = None
     matched: list[dict] = []
     past_cutoff = False
@@ -536,29 +854,27 @@ def list_recent_channel_videos(
             if live in ("is_live", "is_upcoming"):
                 log(f"Skipping live/upcoming: {vid}")
                 continue
+            hit = {
+                "id": vid,
+                "title": info["title"] or titles.get(vid, vid),
+                "dt": info["dt"],
+                "duration": info.get("duration"),
+            }
             if window is not None:
                 place = in_ist_window(info["dt"], window[0], window[1])
                 if place == "too_new":
-                    # Newest-first listing: today's IST uploads sit above yesterday's window.
+                    # Newest-first listing: today's IST uploads sit above the window.
                     continue
                 if place == "in":
-                    matched.append({
-                        "id": vid,
-                        "title": info["title"] or titles.get(vid, vid),
-                        "dt": info["dt"],
-                        "duration": info.get("duration"),
-                    })
+                    matched.append(hit)
                     continue
-                past_cutoff = True
-                break
+                if newest_first:
+                    past_cutoff = True
+                    break
+                continue
             if _in_window(info["dt"], cutoff, info["used_timestamp"]):
-                matched.append({
-                    "id": vid,
-                    "title": info["title"] or titles.get(vid, vid),
-                    "dt": info["dt"],
-                    "duration": info.get("duration"),
-                })
-            else:
+                matched.append(hit)
+            elif newest_first:
                 # /videos is newest-first; older than cutoff means the rest are older too.
                 past_cutoff = True
                 break
@@ -580,6 +896,73 @@ def list_recent_channel_videos(
         dur_s = f"{dur // 60}m" if isinstance(dur, int) else "?"
         log(f"  {as_ist(v['dt']).strftime('%Y-%m-%d')}  {v['id']}  {dur_s}  {v['title']}")
     return matched
+
+
+def list_recent_channel_videos(
+    url_or_handle: str,
+    days: int,
+    *,
+    window: tuple[datetime, datetime] | None = None,
+) -> list[dict]:
+    """Return videos from the channel /videos tab in a date window.
+
+    `window` is [start, end) compared in Asia/Kolkata (daily job).
+    Without `window`, keep the legacy UTC rolling `--days` lookback.
+    """
+    videos_url = channel_videos_tab_url(url_or_handle)
+    log(f"Listing channel videos from {videos_url} (inspecting up to {CHANNEL_INSPECT_LIMIT})")
+    entries = _flat_channel_entries(videos_url, CHANNEL_INSPECT_LIMIT)
+    if not entries:
+        raise SummarizerError(f"yt-dlp returned no videos for {videos_url}")
+    cutoff = _log_listing_window(days, window)
+    ids, titles = _entry_ids_and_titles(entries)
+    return _match_videos_in_window(ids, titles, days, window, cutoff, newest_first=True)
+
+
+def playlist_title_from_entries(entries: list[dict]) -> str:
+    for entry in entries:
+        for key in ("playlist_title", "playlist"):
+            title = str(entry.get(key) or "").strip()
+            if title and title.lower() not in ("na", "none", "null"):
+                return title
+    return ""
+
+
+def playlist_folder_name(pid: str, title: str) -> str:
+    """Sanitized playlist title, or the playlist id when the title is unavailable."""
+    if title.strip():
+        return sanitize_folder_name(title)
+    log(f"WARNING: no playlist title for {pid}; using the playlist id as the folder name.")
+    return sanitize_folder_name(pid)
+
+
+def list_recent_playlist_videos(
+    url: str,
+    days: int,
+    *,
+    window: tuple[datetime, datetime] | None = None,
+) -> tuple[list[dict], str]:
+    """Return (videos in the date window, playlist title) for a /playlist?list=ID URL.
+
+    Entries are date-filtered exactly like a channel: a video only counts if its
+    own upload date is inside the window, never because it was added to the
+    playlist recently. Playlists are in curator order rather than newest-first,
+    so every entry up to CHANNEL_INSPECT_LIMIT is checked (no early break).
+    """
+    pid = playlist_id(url)
+    if not pid:
+        raise SummarizerError(f"Not a playlist URL: {url!r}")
+    listing_url = playlist_url(url)
+    log(f"Listing playlist videos from {listing_url} (inspecting up to {CHANNEL_INSPECT_LIMIT})")
+    entries = _flat_channel_entries(listing_url, CHANNEL_INSPECT_LIMIT)
+    title = playlist_title_from_entries(entries)
+    if not entries:
+        raise SummarizerError(f"yt-dlp returned no videos for {listing_url}")
+    log(f"Playlist title: {title or '(unavailable)'}")
+    cutoff = _log_listing_window(days, window)
+    ids, titles = _entry_ids_and_titles(entries)
+    matched = _match_videos_in_window(ids, titles, days, window, cutoff, newest_first=False)
+    return matched, title
 
 
 def fetch_metadata(video_id: str) -> dict:
@@ -636,44 +1019,267 @@ def title_from_summary_header(path: Path) -> str:
     return line or path.stem
 
 
-def extract_tldr_key_points(text: str) -> str:
-    """Keep TL;DR + key points; drop title/emoji/url/boilerplate headers."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    start = None
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if re.match(r"^TL;DR\s*:", stripped, re.I):
-            start = i
-            break
-        if re.match(r"^Key points\s*:", stripped, re.I):
-            start = i
-            break
-    if start is None:
-        body_lines: list[str] = []
-        skipping_header = True
-        for line in lines:
-            s = line.strip()
-            if skipping_header:
-                if not s:
-                    continue
-                if s.startswith("http") or "youtu.be/" in s.lower() or "youtube.com/" in s.lower():
-                    continue
-                if s.lower().startswith("(summary"):
-                    continue
-                if s.startswith("🎬") or re.match(r"^#{1,6}\s+", s):
-                    continue
-                skipping_header = False
-            body_lines.append(line)
-        return "\n".join(body_lines).strip()
-    body = "\n".join(lines[start:]).strip()
-    cleaned: list[str] = []
-    for line in body.split("\n"):
-        if re.match(r"^#{1,6}\s+", line) and not re.match(
-            r"^#{1,6}\s+(TL;DR|Key points)", line, re.I
-        ):
+def _strip_summary_file_header(lines: list[str]) -> list[str]:
+    """Drop the fixed 3-line header written by `save_summary_from_transcript`.
+
+    Matched on the header's known shape (title / watch URL / `(summary via ...)`)
+    instead of anchoring on a section name, so the model body below survives no
+    matter which order the model emitted its sections in.
+    """
+    i = 0
+    consumed = 0
+    while i < len(lines) and consumed < SUMMARY_HEADER_LINES:
+        s = lines[i].strip()
+        if not s:
+            i += 1
             continue
-        cleaned.append(line)
-    return "\n".join(cleaned).strip()
+        if (
+            _HEADER_TITLE_LINE.match(s)
+            or _HEADER_URL_LINE.match(s)
+            or _HEADER_SOURCE_LINE.match(s)
+        ):
+            i += 1
+            consumed += 1
+            continue
+        break
+    return lines[i:]
+
+
+def summary_body_problems(body: str) -> list[str]:
+    """Ways `body` deviates from the FINAL_SYSTEM output contract (never fatal)."""
+    lines = body.split("\n")
+    tldr_at = next(
+        (i for i, line in enumerate(lines) if _TLDR_LINE.match(line.strip())), None
+    )
+    problems: list[str] = []
+    if tldr_at is None:
+        problems.append("missing 'TL;DR:'")
+    else:
+        above = sum(1 for line in lines[:tldr_at] if line.strip())
+        if above:
+            problems.append(
+                f"{above} line(s) of content above the TL;DR line (sections out of order)"
+            )
+    if not any(_KEY_POINTS_LINE.match(line.strip()) for line in lines):
+        problems.append("missing 'Key points:'")
+    return problems
+
+
+def _summary_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Group body lines into ordered (kind, lines) blocks.
+
+    Kinds: tldr, key_points, tags, entities, note, other. `Tags:` and `Entities:`
+    are single-line blocks on purpose — absorbing a following prose line into them
+    would corrupt the field, so that line starts an `other` block instead.
+    """
+    blocks: list[tuple[str, list[str]]] = []
+    open_kind = ""
+
+    def start(kind: str, line: str) -> None:
+        nonlocal open_kind
+        blocks.append((kind, [line]))
+        open_kind = kind
+
+    for raw in lines:
+        line = raw.rstrip()
+        if not line.strip():
+            if open_kind == "other":
+                open_kind = ""
+            continue
+        stripped = line.strip()
+        if _TLDR_LINE.match(stripped):
+            start("tldr", stripped)
+        elif _KEY_POINTS_LINE.match(stripped):
+            start("key_points", stripped)
+        elif _BULLET_LINE.match(stripped):
+            if open_kind == "key_points":
+                blocks[-1][1].append(stripped)
+            else:
+                start("key_points", stripped)
+        elif _TAGS_LINE.match(stripped):
+            start("tags", stripped)
+            open_kind = ""
+        elif _ENTITIES_LINE.match(stripped):
+            start("entities", stripped)
+            open_kind = ""
+        elif _NOTE_LINE.match(stripped):
+            start("note", stripped)
+        elif open_kind in ("tldr", "key_points", "note", "other"):
+            blocks[-1][1].append(stripped)
+        else:
+            start("other", stripped)
+    return blocks
+
+
+def _normalize_tag(raw: str) -> str:
+    tag = raw.strip().strip("`*_").strip()
+    tag = tag.lstrip("#").strip()
+    tag = re.sub(r"^[\s\-\u2013\u2014]+", "", tag)
+    tag = re.sub(r"[\s.,;:]+$", "", tag)
+    tag = re.sub(r"\s+", "-", tag.lower())
+    return re.sub(r"-{2,}", "-", tag).strip("-")
+
+
+def _normalize_tags_line(line: str, changes: list[str]) -> str:
+    m = _TAGS_LINE.match(line)
+    raw_tags = [t for t in re.split(r"[,;|]", m.group(1) if m else "") if t.strip()]
+    seen: dict[str, str] = {}
+    changed = 0
+    for raw in raw_tags:
+        tag = _normalize_tag(raw)
+        if not tag:
+            continue
+        if tag != raw.strip():
+            changed += 1
+        seen.setdefault(tag, tag)
+    tags = list(seen)
+    if changed:
+        changes.append(f"rewrote {changed} tag(s) to lowercase/hyphenated form")
+    dupes = len([t for t in raw_tags if _normalize_tag(t)]) - len(tags)
+    if dupes > 0:
+        changes.append(f"dropped {dupes} duplicate tag(s)")
+    if len(tags) > MAX_TAGS:
+        changes.append(f"capped tags {len(tags)} -> {MAX_TAGS}")
+        tags = tags[:MAX_TAGS]
+    return "Tags: " + ", ".join(tags)
+
+
+def _normalize_entities_line(line: str, changes: list[str]) -> str:
+    m = _ENTITIES_LINE.match(line)
+    value = m.group(1).strip() if m else ""
+    if not value or value.lower().rstrip(".") in ("none", "n/a"):
+        return "Entities: none"
+    seen: dict[str, str] = {}
+    total = 0
+    for raw in value.split(","):
+        name = raw.strip().strip("`*_").strip()
+        if not name:
+            continue
+        total += 1
+        seen.setdefault(name.casefold(), name)
+    dupes = total - len(seen)
+    if dupes > 0:
+        changes.append(f"dropped {dupes} duplicate entity/entities")
+    return "Entities: " + ", ".join(seen.values())
+
+
+def _filter_self_promo(bullets: list[str], changes: list[str]) -> list[str]:
+    kept, dropped = [], []
+    for bullet in bullets:
+        if any(p.search(bullet) for p in _SELF_PROMO_BULLET):
+            dropped.append(bullet)
+        else:
+            kept.append(bullet)
+    if not dropped:
+        return bullets
+    if len(kept) < 2 or len(dropped) > max(1, int(len(bullets) * _SELF_PROMO_MAX_SHARE)):
+        changes.append(
+            f"self-promo filter matched {len(dropped)}/{len(bullets)} bullet(s) — "
+            "too many to be boilerplate, so all bullets were kept"
+        )
+        return bullets
+    preview = "; ".join(b[:70] for b in dropped)
+    changes.append(f"dropped {len(dropped)} self-promo bullet(s): {preview}")
+    return kept
+
+
+def normalize_summary_body(body: str, *, origin: str = "") -> str:
+    """Force a model summary onto the FINAL_SYSTEM contract before it is saved.
+
+    Deterministic where prompting is not: sections are reordered to
+    TL;DR -> Key points -> Tags -> Entities, a missing `Key points:` header is
+    inserted, tags are lowercased/hyphenated/deduped/capped, entities are deduped
+    case-insensitively but kept verbatim, and unambiguous self-promo bullets are
+    dropped. Every change is logged so the mutation is never silent.
+    """
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    blocks = _summary_blocks(text.split("\n"))
+    if not blocks:
+        return text
+    changes: list[str] = []
+
+    order = {"tldr": 0, "key_points": 1, "tags": 2, "entities": 3, "note": 4, "other": 5}
+    seen_order = [k for k, _ in blocks if k in ("tldr", "key_points", "tags", "entities")]
+    canonical = [k for k in ("tldr", "key_points", "tags", "entities") if k in seen_order]
+    deduped = [k for i, k in enumerate(seen_order) if i == 0 or k != seen_order[i - 1]]
+    if deduped != canonical:
+        changes.append(
+            "reordered sections to TL;DR -> Key points -> Tags -> Entities "
+            f"(model emitted {' -> '.join(deduped) or 'nothing recognizable'})"
+        )
+
+    grouped: dict[str, list[str]] = {}
+    for kind, lines in blocks:
+        grouped.setdefault(kind, []).extend(lines)
+
+    out: list[str] = []
+    for kind in sorted(grouped, key=lambda k: order.get(k, 9)):
+        lines = grouped[kind]
+        if kind == "key_points":
+            header = [l for l in lines if _KEY_POINTS_LINE.match(l)]
+            rest = [l for l in lines if not _KEY_POINTS_LINE.match(l)]
+            bullets = [l for l in rest if _BULLET_LINE.match(l)]
+            other = [l for l in rest if not _BULLET_LINE.match(l)]
+            if not header:
+                changes.append("inserted the missing 'Key points:' header")
+            if bullets:
+                bullets = _filter_self_promo(bullets, changes)
+            if not bullets and not other:
+                continue
+            out.append("Key points:")
+            out.extend(bullets + other)
+        elif kind == "tags":
+            out.append(_normalize_tags_line(lines[0], changes))
+            if len(lines) > 1:
+                out.extend(lines[1:])
+        elif kind == "entities":
+            out.append(_normalize_entities_line(lines[0], changes))
+            if len(lines) > 1:
+                out.extend(lines[1:])
+        else:
+            if kind == "other":
+                changes.append(
+                    f"moved {len(lines)} unlabelled line(s) below the four sections"
+                )
+            out.extend(lines)
+        # Tags and Entities are adjacent lines in the contract template; every
+        # other section is separated by a blank line.
+        if kind != "tags":
+            out.append("")
+
+    rebuilt = "\n".join(out).strip()
+    if changes:
+        where = f" in {origin}" if origin else ""
+        detail = f"normalized summary body{where}: " + "; ".join(changes)
+        log(f"WARNING {detail}")
+        append_runtime_error("yt_summarize", detail)
+    return rebuilt
+
+
+def extract_tldr_key_points(text: str, *, origin: str = "") -> str:
+    """Return the model body of a saved summary, with only the file header removed.
+
+    Order-insensitive on purpose: TL;DR, `Key points:`, bullets, `Tags:`,
+    `Entities:`, and any `NOTE:` line are all kept wherever they appear. A body
+    that breaks the prompt's contract is logged loudly and still returned whole,
+    so a formatting slip can never silently shrink the digest.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    body = "\n".join(_strip_summary_file_header(normalized.split("\n"))).strip()
+    if not body:
+        return ""
+    problems = summary_body_problems(body)
+    if problems:
+        where = f" in {origin}" if origin else ""
+        detail = (
+            f"summary body off-contract{where}: {'; '.join(problems)} "
+            f"— keeping all {len(body.splitlines())} body line(s)"
+        )
+        log(f"WARNING {detail}")
+        append_runtime_error("yt_summarize", detail)
+    return body
 
 
 def summary_filename(title: str, video_id: str, when: datetime | None = None) -> str:
@@ -694,6 +1300,47 @@ def _date_prefix_from_name(name: str) -> datetime | None:
 
 def channel_dir_for(save_root: Path, slug: str) -> Path:
     return Path(save_root) / sanitize_folder_name(slug)
+
+
+# Written into a playlist's summaries folder so later runs (and digest-only runs,
+# which never call yt-dlp) can map a playlist id back to its title-named folder.
+PLAYLIST_MARKER = ".playlist.json"
+
+
+def write_playlist_marker(folder: Path, pid: str, title: str, url: str) -> None:
+    payload = {"playlist_id": pid, "playlist_title": title, "url": url}
+    try:
+        (folder / PLAYLIST_MARKER).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError as e:
+        log(f"Could not write {PLAYLIST_MARKER} in {folder}: {e}")
+
+
+def read_playlist_marker(folder: Path) -> dict | None:
+    path = Path(folder) / PLAYLIST_MARKER
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def is_playlist_folder(folder: Path) -> bool:
+    return (Path(folder) / PLAYLIST_MARKER).is_file()
+
+
+def find_playlist_folder(save_root: Path, pid: str) -> Path | None:
+    root = Path(save_root)
+    if not root.is_dir():
+        return None
+    for path in sorted(root.iterdir()):
+        if not path.is_dir():
+            continue
+        marker = read_playlist_marker(path)
+        if marker and str(marker.get("playlist_id") or "") == pid:
+            return path
+    return None
 
 
 def relocate_summary(src: Path, dest: Path) -> Path:
@@ -757,11 +1404,66 @@ def find_existing_summary(video_id: str, channel_dir: Path, save_root: Path) -> 
     return None
 
 
+def find_summary_in_other_folders(
+    video_id: str,
+    save_root: Path,
+    channel_dir: Path,
+) -> Path | None:
+    """Same video id already summarized under a different source folder.
+
+    A playlist and one of the channels can both list the same video. The file is
+    left where it is — the first source to summarize it owns it.
+    """
+    root = Path(save_root)
+    if not root.is_dir():
+        return None
+    try:
+        skip = channel_dir.resolve()
+    except OSError:
+        skip = channel_dir
+    for folder in sorted(root.iterdir()):
+        if not folder.is_dir():
+            continue
+        try:
+            if folder.resolve() == skip:
+                continue
+        except OSError:
+            if folder == channel_dir:
+                continue
+        for path in folder.glob("*.md"):
+            if not path.is_file() or _DIGEST_FILE.match(path.name):
+                continue
+            if video_id_from_summary_file(path) == video_id:
+                return path
+    return None
+
+
 # ------------------------------ transcript path ----------------------------- #
 
 _VTT_TIMESTAMP = re.compile(
     r"^\d{2}:\d{2}(?::\d{2})?[\.,]\d{3}\s+-->\s+\d{2}:\d{2}(?::\d{2})?[\.,]\d{3}"
 )
+
+
+def caption_cues_from_segments(segments) -> list[dict]:
+    """Keep start/duration when the caption API provides them."""
+    cues: list[dict] = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        piece = str(seg.get("text") or "").strip()
+        if not piece:
+            continue
+        cue: dict = {"text": piece}
+        try:
+            if seg.get("start") is not None:
+                cue["start"] = float(seg.get("start"))
+            if seg.get("duration") is not None:
+                cue["duration"] = float(seg.get("duration"))
+        except (TypeError, ValueError):
+            pass
+        cues.append(cue)
+    return cues
 
 
 def caption_text_from_segments(segments) -> str | None:
@@ -775,6 +1477,63 @@ def caption_text_from_segments(segments) -> str | None:
             parts.append(piece)
     text = re.sub(r"\s+", " ", " ".join(parts)).strip()
     return text or None
+
+
+def _vtt_seconds(stamp: str) -> float:
+    raw = stamp.replace(",", ".")
+    parts = raw.split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    return float(parts[0])
+
+
+def parse_vtt_cues(text: str) -> list[dict]:
+    """WebVTT cues with start/duration when timestamps are present."""
+    cues: list[dict] = []
+    start = end = None
+    buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal start, end, buf
+        if start is None:
+            return
+        piece = re.sub(r"<[^>]+>", "", " ".join(buf)).strip()
+        if piece:
+            dur = max(0.0, (end or start) - start)
+            cues.append({"text": piece, "start": start, "duration": dur})
+        start = end = None
+        buf = []
+
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            flush()
+            continue
+        upper = line.upper()
+        if upper.startswith("WEBVTT") or upper.startswith("NOTE") or upper.startswith("STYLE"):
+            continue
+        if upper.startswith("KIND:") or upper.startswith("LANGUAGE:"):
+            continue
+        m = _VTT_TIMESTAMP.match(line)
+        if m:
+            flush()
+            tm = re.match(
+                r"^(\d{2}:\d{2}(?::\d{2})?[\.,]\d{3})\s+-->\s+(\d{2}:\d{2}(?::\d{2})?[\.,]\d{3})",
+                line,
+            )
+            if tm:
+                start = _vtt_seconds(tm.group(1))
+                end = _vtt_seconds(tm.group(2))
+            buf = []
+            continue
+        if re.fullmatch(r"\d+", line):
+            continue
+        if start is not None:
+            buf.append(re.sub(r"<[^>]+>", "", line).strip())
+    flush()
+    return cues
 
 
 def parse_vtt(text: str) -> str | None:
@@ -908,8 +1667,11 @@ def get_captions_ytdlp(video_id: str, lang: str) -> tuple[str | None, bool]:
             else:
                 rest.append(path)
         for path in preferred + rest:
-            text = parse_vtt(path.read_text(encoding="utf-8", errors="replace"))
+            raw_vtt = path.read_text(encoding="utf-8", errors="replace")
+            cues = parse_vtt_cues(raw_vtt)
+            text = parse_vtt(raw_vtt)
             if text:
+                text = filter_transcript(text, video_id=video_id, cues=cues or None)
                 return text, False
         return None, False
     finally:
@@ -974,7 +1736,11 @@ def _ytt_fetch_once(video_id: str, lang: str) -> str | None:
         raise
 
     raw = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else fetched
-    return caption_text_from_segments(raw)
+    cues = caption_cues_from_segments(raw)
+    text = caption_text_from_segments(raw)
+    if text:
+        text = filter_transcript(text, video_id=video_id, cues=cues or None)
+    return text
 
 
 def get_captions(video_id: str, lang: str) -> tuple[str | None, str]:
@@ -1034,29 +1800,75 @@ def fetch_transcript(
     lang: str,
     *,
     keep_audio: bool = False,
+    allow_whisper: bool = True,
 ) -> tuple[str, str]:
-    """Captions first; Groq Whisper only after 429s or truly missing tracks.
+    """Captions first; Whisper only after 429s or truly missing tracks.
 
-    Fallback order: transcript-api → wait/retry → yt-dlp subs → Groq (if key set).
+    Fallback order: transcript-api → wait/retry → yt-dlp subs → local Whisper
+    (then Groq, then OpenRouter STT). When allow_whisper is False, missing captions
+    return ("", "whisper-needed") and a 429 with no STT provider still raises.
     """
     try:
         text, source = get_captions(video_id, lang)
     except CaptionRateLimitError:
         log(f"YouTube rate-limited captions for {video_id} (not a missing transcript).")
-        if GROQ_API_KEY:
-            log(f"Falling back to Groq Whisper for {video_id}.")
-            return whisper_fallback(video_id, keep_audio=keep_audio), "whisper"
+        if allow_whisper and stt_available():
+            log(f"Queueing Whisper fallback for {video_id}.")
+            raw = whisper_fallback(video_id, keep_audio=keep_audio)
+            return filter_transcript(raw, video_id=video_id, cues=None), "whisper"
         raise RateLimitError(
-            f"YouTube rate-limited captions for {video_id}; GROQ_API_KEY isn't set, "
-            "so Whisper can't run. Wait before rerunning the batch — do not hammer timedtext."
+            f"YouTube rate-limited captions for {video_id}; no Whisper provider is "
+            "configured (local WHISPER_CLI/WHISPER_PYTHON, GROQ_API_KEY, or "
+            "OPENROUTER_API_KEY), so audio transcription can't run. Wait before "
+            "rerunning the batch — do not hammer timedtext."
         )
     if text:
         return text, source
     log(f"No captions/transcript for {video_id} (tracks missing or disabled).")
-    return whisper_fallback(video_id, keep_audio=keep_audio), "whisper"
+    if not allow_whisper:
+        return "", "whisper-needed"
+    raw = whisper_fallback(video_id, keep_audio=keep_audio)
+    return filter_transcript(raw, video_id=video_id, cues=None), "whisper"
 
 
-# ------------------------------- whisper path ------------------------------- #
+def acquire_transcript(
+    video_id: str,
+    lang: str,
+) -> tuple[str, str, bool]:
+    """Captions/VTT only. Returns (text, source, needs_whisper). Never uses GPU."""
+    try:
+        text, source = get_captions(video_id, lang)
+    except CaptionRateLimitError:
+        log(f"YouTube rate-limited captions for {video_id} (not a missing transcript).")
+        if stt_available():
+            return "", "whisper-needed", True
+        raise RateLimitError(
+            f"YouTube rate-limited captions for {video_id}; no Whisper provider is "
+            "configured (local WHISPER_CLI/WHISPER_PYTHON, GROQ_API_KEY, or "
+            "OPENROUTER_API_KEY), so audio transcription can't run. Wait before "
+            "rerunning the batch — do not hammer timedtext."
+        )
+    if text:
+        return text, source, False
+    log(f"No captions/transcript for {video_id} (tracks missing or disabled).")
+    return "", "whisper-needed", True
+
+
+def stt_available() -> bool:
+    """True if any Whisper/STT provider can run (local, Groq, or OpenRouter)."""
+    return bool(whisper_provider_names())
+
+
+def whisper_provider_names() -> list[str]:
+    """Configured STT providers in order: local → Groq → OpenRouter."""
+    names: list[str] = []
+    if whisper_local.local_whisper_available():
+        names.append("local")
+    if GROQ_API_KEY:
+        names.append("groq")
+    if OPENROUTER_API_KEY:
+        names.append("openrouter")
+    return names
 
 def download_audio(video_id: str, workdir: Path) -> Path:
     """Download bestaudio as a compact mono 16kHz mp3 via yt-dlp (+ffmpeg)."""
@@ -1267,12 +2079,13 @@ def openrouter_transcribe(path: Path) -> str:
 
 
 def whisper_fallback(video_id: str, keep_audio: bool = False) -> str:
-    use_groq = bool(GROQ_API_KEY)
-    use_openrouter = bool(OPENROUTER_API_KEY)
-    if not use_groq and not use_openrouter:
+    """Local Whisper first, then Groq, then OpenRouter STT. Local uses the full mp3."""
+    providers = whisper_provider_names()
+    if not providers:
         raise SummarizerError(
-            "This video has no captions/transcript and neither GROQ_API_KEY nor "
-            "OPENROUTER_API_KEY is set, so audio transcription can't run."
+            "This video has no captions/transcript and no Whisper provider is configured "
+            "(local WHISPER_CLI/WHISPER_PYTHON, GROQ_API_KEY, or OPENROUTER_API_KEY), "
+            "so audio transcription can't run."
         )
     if not shutil.which("ffmpeg"):
         raise SummarizerError(
@@ -1281,24 +2094,50 @@ def whisper_fallback(video_id: str, keep_audio: bool = False) -> str:
             "  macOS:    brew install ffmpeg"
         )
     workdir = Path(tempfile.mkdtemp(prefix="ytsum_"))
+    errors: list[str] = []
     try:
         audio = download_audio(video_id, workdir)
+        if "local" in providers:
+            log(f"Transcribing {audio.name} via local faster-whisper ...")
+            try:
+                text = whisper_local.transcribe_file(audio)
+                text = re.sub(r"\s+", " ", text).strip()
+                if text:
+                    return text
+                errors.append("local Whisper returned no text")
+            except whisper_local.WhisperLocalError as e:
+                errors.append(str(e))
+                log(f"Local Whisper failed; trying next STT provider if any ({e})")
+        cloud = [p for p in providers if p != "local"]
+        if not cloud:
+            raise SummarizerError(
+                "Whisper returned no text. " + ("; ".join(errors) if errors else "")
+            )
         segments = segment_audio(audio, workdir)
-        if use_groq:
-            transcribe = groq_transcribe
-            label = f"Groq ({GROQ_WHISPER_MODEL})"
-        else:
-            transcribe = openrouter_transcribe
-            label = f"OpenRouter STT ({OPENROUTER_TRANSCRIBE_MODEL})"
-        log(f"Transcribing {len(segments)} segment(s) via {label} ...")
-        parts = []
-        for idx, seg in enumerate(segments, 1):
-            log(f"  segment {idx}/{len(segments)}")
-            parts.append(transcribe(seg))
-        text = re.sub(r"\s+", " ", " ".join(parts)).strip()
-        if not text:
-            raise SummarizerError("Whisper returned no text.")
-        return text
+        for name in cloud:
+            if name == "groq":
+                transcribe = groq_transcribe
+                label = f"Groq ({GROQ_WHISPER_MODEL})"
+            else:
+                transcribe = openrouter_transcribe
+                label = f"OpenRouter STT ({OPENROUTER_TRANSCRIBE_MODEL})"
+            log(f"Transcribing {len(segments)} segment(s) via {label} ...")
+            try:
+                parts = []
+                for idx, seg in enumerate(segments, 1):
+                    log(f"  segment {idx}/{len(segments)}")
+                    parts.append(transcribe(seg))
+                text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+                if text:
+                    return text
+                errors.append(f"{label} returned no text")
+            except (SummarizerError, RateLimitError) as e:
+                errors.append(str(e))
+                log(f"{label} failed; trying next STT provider if any")
+                continue
+        raise SummarizerError(
+            "Whisper returned no text. " + ("; ".join(errors) if errors else "")
+        )
     finally:
         if keep_audio:
             log(f"Audio kept at: {workdir}")
@@ -1306,87 +2145,283 @@ def whisper_fallback(video_id: str, keep_audio: bool = False) -> str:
             shutil.rmtree(workdir, ignore_errors=True)
 
 
+def unload_whisper() -> None:
+    """Call after Phase 2 so Ollama can use the GPU. Whisper already ran in subprocesses."""
+    whisper_local.unload()
+    log("Whisper unloaded; GPU is free for Ollama.")
+
+
 # ------------------------------ summarization ------------------------------- #
 
-def openrouter_chat(system: str, user: str, model: str, max_tokens: int = 1200) -> str:
-    if not OPENROUTER_API_KEY:
-        raise SummarizerError("OPENROUTER_API_KEY isn't set. Add it to .env.")
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
-    }
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "X-Title": "yt-summarize",
-    }
-    last_detail = ""
-    for attempt in range(MAX_RETRIES + 1):
+_SENTENCE_END = frozenset(".?!")
+
+
+def _word_ends_sentence(word: str) -> bool:
+    return bool(word) and word[-1] in _SENTENCE_END
+
+
+def _units_from_cues(cues: list[dict]) -> list[list[str]] | None:
+    """Group cue texts on timestamp gaps above TIMESTAMP_GAP_SECONDS."""
+    groups: list[list[str]] = []
+    current: list[str] = []
+    prev_end: float | None = None
+    used_ts = False
+    for cue in cues:
+        text = str(cue.get("text") or "").strip()
+        if not text:
+            continue
         try:
-            r = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=300)
-        except requests.RequestException as e:
-            last_detail = type(e).__name__
-            if attempt >= MAX_RETRIES:
-                break
-            _sleep_backoff("OpenRouter", attempt)
+            start = float(cue["start"]) if cue.get("start") is not None else None
+            dur = float(cue.get("duration") or 0.0)
+        except (TypeError, ValueError, KeyError):
+            start = None
+            dur = 0.0
+        if start is not None:
+            used_ts = True
+            if prev_end is not None and start - prev_end > TIMESTAMP_GAP_SECONDS and current:
+                groups.append(current)
+                current = []
+            prev_end = start + dur
+        current.extend(text.split())
+    if current:
+        groups.append(current)
+    if not used_ts or not groups:
+        return None
+    return groups
+
+
+def _units_from_sentences(text: str) -> list[list[str]]:
+    words = (text or "").split()
+    if not words:
+        return []
+    units: list[list[str]] = []
+    buf: list[str] = []
+    for w in words:
+        buf.append(w)
+        if _word_ends_sentence(w):
+            units.append(buf)
+            buf = []
+    if buf:
+        units.append(buf)
+    return units
+
+
+def split_transcript_chunks(
+    text: str,
+    limit: int,
+    *,
+    overlap: int | None = None,
+    min_tail_ratio: float | None = None,
+    cues: list[dict] | None = None,
+) -> list[str]:
+    """Sentence or timestamp-gap units, packed to `limit`, with overlap and tail merge.
+
+    Overlap scales with `limit` so small unit-test limits stay non-overlapping
+    (1800 → 150; a limit of 8 → 0).
+    """
+    words = (text or "").split()
+    if not words:
+        return []
+    limit = max(1, int(limit))
+    if overlap is None:
+        overlap = int(limit * CHUNK_OVERLAP_WORDS / max(CHUNK_TARGET_WORDS, 1))
+    overlap = max(0, int(overlap))
+    if min_tail_ratio is None:
+        min_tail_ratio = CHUNK_MIN_TAIL_RATIO
+
+    units = _units_from_cues(cues) if cues else None
+    if units is None:
+        units = _units_from_sentences(text)
+
+    packed: list[list[str]] = []
+    current: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current
+        if current:
+            packed.append(current)
+            current = current[-overlap:] if overlap else []
+
+    for unit in units:
+        if len(unit) > limit:
+            _flush()
+            for i in range(0, len(unit), limit):
+                piece = unit[i : i + limit]
+                if current and len(current) + len(piece) > limit:
+                    packed.append(current)
+                    current = (current[-overlap:] if overlap else []) + piece
+                else:
+                    current = current + piece
             continue
-        if _is_rate_limited(r):
-            last_detail = f"HTTP {r.status_code}"
-            if attempt >= MAX_RETRIES:
-                break
-            _sleep_backoff("OpenRouter", attempt, r)
+        if current and len(current) + len(unit) > limit:
+            packed.append(current)
+            current = (current[-overlap:] if overlap else []) + unit
+        else:
+            current = current + unit
+    if current:
+        packed.append(current)
+
+    if len(packed) >= 2 and len(packed[-1]) < min_tail_ratio * limit:
+        packed[-2] = packed[-2] + packed[-1]
+        packed.pop()
+
+    return [" ".join(c) for c in packed if c]
+
+
+def _label_chunk_blocks(partials: list[str]) -> str:
+    n = len(partials)
+    return "\n\n".join(
+        f"--- Chunk {i} of {n} ---\n{part}" for i, part in enumerate(partials, 1)
+    )
+
+
+def _reduce_partials(
+    partials: list[str],
+    title: str,
+    author: str,
+    model: str,
+    n_bullets: int,
+    *,
+    transcript: str,
+    chunk_target: int,
+    level: int,
+    remapped: bool,
+) -> str:
+    combined = _label_chunk_blocks(partials)
+    limit = effective_max_words_single_pass()
+    if len(combined.split()) <= limit or level >= 2:
+        if len(combined.split()) > limit and level >= 2 and not remapped:
+            bumped = max(chunk_target + 400, int(chunk_target * 1.4))
+            log(f"Reduce still over {limit} words after 2 levels; re-mapping at {bumped} words/chunk.")
+            return _map_reduce(
+                transcript,
+                title,
+                author,
+                model,
+                n_bullets,
+                chunk_target=bumped,
+                remapped=True,
+            )
+        return chat(
+            FINAL_SYSTEM,
+            reduce_user(title, author, n_bullets, combined),
+            model,
+            max_tokens=SUMMARY_MAX_TOKENS,
+        )
+
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_words = 0
+    for part in partials:
+        n = len(part.split())
+        if current and current_words + n > limit:
+            batches.append(current)
+            current = []
+            current_words = 0
+        current.append(part)
+        current_words += n
+    if current:
+        batches.append(current)
+
+    mids: list[str] = []
+    for batch in batches:
+        if len(batch) == 1 and len(batch[0].split()) <= limit:
+            mids.append(batch[0])
             continue
-        if not r.ok:
-            raise SummarizerError(f"OpenRouter error ({r.status_code}): {r.text[:300]}")
-        data = r.json()
-        if "error" in data:
-            err = data["error"]
-            if isinstance(err, dict) and (
-                err.get("code") == 429 or "rate" in str(err.get("message", "")).lower()
-            ):
-                last_detail = "error.rate_limit"
-                if attempt >= MAX_RETRIES:
-                    break
-                _sleep_backoff("OpenRouter", attempt, r)
-                continue
-            raise SummarizerError(f"OpenRouter error: {err}")
-        record_openrouter_usage(data, model=model)
-        return data["choices"][0]["message"]["content"].strip()
-    raise RateLimitError(f"OpenRouter still rate-limited after {MAX_RETRIES + 1} attempts ({last_detail})")
+        mids.append(
+            _reduce_partials(
+                batch,
+                title,
+                author,
+                model,
+                n_bullets,
+                transcript=transcript,
+                chunk_target=chunk_target,
+                level=level + 1,
+                remapped=remapped,
+            )
+        )
+    return _reduce_partials(
+        mids,
+        title,
+        author,
+        model,
+        n_bullets,
+        transcript=transcript,
+        chunk_target=chunk_target,
+        level=level + 1,
+        remapped=remapped,
+    )
 
 
-def summarize(transcript: str, title: str, author: str, model: str) -> str:
-    words = transcript.split()
-    ctx = f"Video title: {title}\nChannel: {author}\n\n"
-
-    if len(words) <= MAX_WORDS_SINGLE_PASS:
-        return openrouter_chat(FINAL_SYSTEM, ctx + "Transcript:\n" + transcript, model)
-
-    # Map-reduce for long transcripts.
-    chunks = [
-        " ".join(words[i:i + MAX_WORDS_SINGLE_PASS])
-        for i in range(0, len(words), MAX_WORDS_SINGLE_PASS)
-    ]
-    log(f"Long transcript - map-reduce over {len(chunks)} chunks.")
+def _map_reduce(
+    transcript: str,
+    title: str,
+    author: str,
+    model: str,
+    n_bullets: int,
+    *,
+    chunk_target: int,
+    remapped: bool = False,
+    cues: list[dict] | None = None,
+) -> str:
+    chunks = split_transcript_chunks(transcript, chunk_target, cues=cues)
+    if not chunks:
+        chunks = [transcript]
+    log(f"Long transcript - map-reduce over {len(chunks)} chunks (target {chunk_target}).")
+    n = len(chunks)
     partials = []
     for i, chunk in enumerate(chunks, 1):
-        sys_p = (
-            f"You are summarizing part {i} of {len(chunks)} of a long video transcript. "
-            "Extract the key points, claims, specific data/numbers, and conclusions from THIS "
-            "part as concise bullet points. Be faithful and specific. Output bullets only, in English."
+        partials.append(
+            chat(
+                CHUNK_SYSTEM,
+                f"Part {i} of {n}. Write between {CHUNK_BULLETS_MIN} and {CHUNK_BULLETS_MAX} bullets.\n"
+                f"\nTranscript part:\n{chunk}",
+                model,
+            )
         )
-        partials.append(openrouter_chat(sys_p, "Transcript part:\n" + chunk, model, max_tokens=900))
-    combined = "\n".join(partials)
-    return openrouter_chat(
-        FINAL_SYSTEM,
-        ctx + "Below are notes extracted from consecutive parts of the video. Synthesize them "
-        "into the final summary, merging duplicates:\n\n" + combined,
+    return _reduce_partials(
+        partials,
+        title,
+        author,
         model,
+        n_bullets,
+        transcript=transcript,
+        chunk_target=chunk_target,
+        level=0,
+        remapped=remapped,
+    )
+
+
+def summarize(
+    transcript: str,
+    title: str,
+    author: str,
+    model: str,
+    *,
+    cues: list[dict] | None = None,
+) -> str:
+    words = transcript.split()
+    limit = effective_max_words_single_pass()
+    n_bullets = bullet_target(len(words), reduce=len(words) > limit)
+
+    if len(words) <= limit:
+        user = single_pass_user(title, author, n_bullets, transcript)
+        return chat(
+            FINAL_SYSTEM,
+            user,
+            model,
+            max_tokens=SUMMARY_MAX_TOKENS,
+        )
+
+    return _map_reduce(
+        transcript,
+        title,
+        author,
+        model,
+        n_bullets,
+        chunk_target=CHUNK_TARGET_WORDS,
+        cues=cues,
     )
 
 
@@ -1530,7 +2565,7 @@ def content_window_from_args(args: argparse.Namespace) -> tuple[datetime, dateti
     content_day = content_date_from_args(args)
     if content_day is None:
         return None
-    return ist_content_window(content_day)
+    return ist_content_window(content_day, getattr(args, "days", None))
 
 
 def _digest_channel_dirs(save_root: Path, channel_urls: list[str] | None) -> list[Path]:
@@ -1539,7 +2574,20 @@ def _digest_channel_dirs(save_root: Path, channel_urls: list[str] | None) -> lis
     subdirs = [p for p in sorted(save_root.iterdir()) if p.is_dir()]
     if not channel_urls:
         return subdirs
-    wanted_names = {sanitize_folder_name(channel_slug(u)) for u in channel_urls}
+    wanted_names: set[str] = set()
+    playlist_dirs: list[Path] = []
+    for url in channel_urls:
+        pid = playlist_id(url)
+        if pid:
+            # The folder is named after the playlist title, so resolve it via the
+            # marker file rather than the URL (no yt-dlp call in a digest-only run).
+            found = find_playlist_folder(save_root, pid)
+            if found is not None:
+                playlist_dirs.append(found)
+            else:
+                wanted_names.add(sanitize_folder_name(channel_slug(url)))
+            continue
+        wanted_names.add(sanitize_folder_name(channel_slug(url)))
     wanted_keys = {norm_key(n) for n in wanted_names}
     matched: list[Path] = []
     seen: set[str] = set()
@@ -1553,6 +2601,10 @@ def _digest_channel_dirs(save_root: Path, channel_urls: list[str] | None) -> lis
         if path.is_dir() and str(path) not in seen:
             matched.append(path)
             seen.add(str(path))
+    for path in playlist_dirs:
+        if str(path) not in seen:
+            matched.append(path)
+            seen.add(str(path))
     return matched
 
 
@@ -1562,15 +2614,22 @@ def collect_digest_items(
     channel_urls: list[str] | None,
     *,
     content_day: date | None = None,
+    lookback_days: int | None = None,
 ) -> list[dict]:
     """On-disk per-video summaries in the lookback window.
 
-    With `content_day`, include files whose YYYYMMDD prefix is that IST content day.
-    Otherwise keep the legacy UTC rolling `--days` window.
+    With `content_day`, include files whose YYYYMMDD prefix is one of the IST
+    calendar days the window covers (`lookback_days`, default 1, ending on the
+    content day). Otherwise keep the legacy UTC rolling `--days` window.
     """
-    ymd = content_day.strftime("%Y%m%d") if content_day is not None else None
+    ymds: set[str] = set()
     if content_day is not None:
-        log(f"Digest IST content day: {content_day.isoformat()} (filename prefix {ymd})")
+        covered = ist_content_days(content_day, lookback_days)
+        ymds = {d.strftime("%Y%m%d") for d in covered}
+        log(
+            f"Digest IST content day: {content_day.isoformat()} "
+            f"(filename prefixes {', '.join(sorted(ymds))})"
+        )
     else:
         now = datetime.now(timezone.utc)
         cutoff = now - timedelta(days=days)
@@ -1580,12 +2639,15 @@ def collect_digest_items(
         )
     items: list[dict] = []
     for folder in _digest_channel_dirs(save_root, channel_urls):
+        # A playlist section is labelled with the playlist folder name; each video's
+        # own byline would scatter it across the uploading channels instead.
+        folder_label = folder.name if is_playlist_folder(folder) else ""
         for path in sorted(folder.glob("*.md")):
             if not path.is_file() or _DIGEST_FILE.match(path.name):
                 continue
             dt = _date_prefix_from_name(path.name)
             if content_day is not None:
-                if dt is None or dt.strftime("%Y%m%d") != ymd:
+                if dt is None or dt.strftime("%Y%m%d") not in ymds:
                     continue
             else:
                 now = datetime.now(timezone.utc)
@@ -1601,12 +2663,12 @@ def collect_digest_items(
             except OSError as e:
                 log(f"Digest skip (unreadable {path}): {e}")
                 continue
-            body = extract_tldr_key_points(raw)
+            body = extract_tldr_key_points(raw, origin=path.name)
             if not body:
-                log(f"Digest skip (no TL;DR/key points): {path}")
+                log(f"Digest skip (empty summary body): {path}")
                 continue
             items.append({
-                "channel": author_from_summary_file(path) or folder.name,
+                "channel": folder_label or author_from_summary_file(path) or folder.name,
                 "title": title_from_summary_header(path),
                 "video_id": vid,
                 "url": f"https://youtu.be/{vid}",
@@ -1622,7 +2684,7 @@ def format_digest_notes(items: list[dict]) -> str:
     parts = []
     for it in items:
         parts.append(
-            f"CHANNEL: {it['channel']}\n"
+            f"SOURCE: {it['channel']}\n"
             f"TITLE: {it['title']}\n"
             f"URL: {it['url']}\n"
             f"ID: {it['video_id']}\n\n"
@@ -1633,20 +2695,23 @@ def format_digest_notes(items: list[dict]) -> str:
 
 def synthesize_digest(items: list[dict], model: str) -> str:
     notes = format_digest_notes(items)
+    source_list = ", ".join(dict.fromkeys(str(it.get("channel") or "").strip() for it in items if it.get("channel")))
     user_prefix = (
-        "Below are already-written TL;DRs and key points from videos in today's window. "
-        "Each block is tagged with channel, title, and URL/ID. Combine them into the daily digest.\n\n"
+        f"Today's sources, in order: {source_list}\n\n"
+        "Below are already-written summaries from today's window. Each block carries "
+        "SOURCE, title and URL/ID.\n\n"
     )
     words = notes.split()
-    if len(words) <= MAX_WORDS_SINGLE_PASS:
-        return openrouter_chat(DIGEST_SYSTEM, user_prefix + notes, model, max_tokens=4000)
+    limit = max(500, DIGEST_MAX_WORDS_SINGLE_PASS)
+    if len(words) <= limit:
+        return chat(DIGEST_SYSTEM, user_prefix + notes, model, max_tokens=900)
 
     chunks: list[list[dict]] = []
     current: list[dict] = []
     current_words = 0
     for it in items:
         n = len(format_digest_notes([it]).split())
-        if current and current_words + n > MAX_WORDS_SINGLE_PASS:
+        if current and current_words + n > limit:
             chunks.append(current)
             current = []
             current_words = 0
@@ -1657,29 +2722,28 @@ def synthesize_digest(items: list[dict], model: str) -> str:
     log(f"Digest notes are long - map-reduce over {len(chunks)} chunks.")
     partials = []
     for i, chunk in enumerate(chunks, 1):
-        sys_p = (
-            f"You are drafting part {i} of {len(chunks)} of a daily video digest. "
-            "From THIS subset of notes only, write a short TL;DR and brief per-channel notes. "
-            "Be faithful and specific. English only. Do not invent anything not in the notes."
+        chunk_sources = ", ".join(
+            dict.fromkeys(str(it.get("channel") or "").strip() for it in chunk if it.get("channel"))
         )
+        sys_p = DIGEST_SYSTEM
         partials.append(
-            openrouter_chat(
+            chat(
                 sys_p,
-                user_prefix + format_digest_notes(chunk),
+                f"Today's sources, in order: {chunk_sources}\n\n"
+                f"Part {i} of {len(chunks)} of today's notes.\n\n"
+                + format_digest_notes(chunk),
                 model,
-                max_tokens=2000,
+                max_tokens=900,
             )
         )
     combined = "\n\n".join(
         f"--- Partial {i} ---\n{part}" for i, part in enumerate(partials, 1)
     )
-    return openrouter_chat(
+    return chat(
         DIGEST_SYSTEM,
-        "Below are partial digests from consecutive subsets of today's video notes. "
-        "Synthesize them into one final digest, merging duplicates, keeping channel sections "
-        "distinct, and dropping nothing important:\n\n" + combined,
+        DIGEST_MAP_USER_PREFIX + combined,
         model,
-        max_tokens=4000,
+        max_tokens=900,
     )
 
 
@@ -2248,14 +3312,18 @@ def build_and_deliver_digest(
     save_root = Path(args.save_dir)
     content_day = content_date_from_args(args)
     items = collect_digest_items(
-        save_root, args.days, channel_urls, content_day=content_day
+        save_root,
+        args.days,
+        channel_urls,
+        content_day=content_day,
+        lookback_days=args.days,
     )
     if not items:
         log("No on-disk summaries in the day window; digest not built.")
         return None
     channels = sorted({it["channel"] for it in items}, key=str.lower)
     log(
-        f"Digest: {len(items)} video(s) from {len(channels)} channel(s): "
+        f"Digest: {len(items)} video(s) from {len(channels)} source(s): "
         + ", ".join(channels)
     )
     log(f"Synthesizing daily digest with {args.model} ...")
@@ -2298,20 +3366,37 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--channels",
         metavar="FILE",
-        help="Text file: one channel URL or @handle per line (# comments / blanks ignored)",
+        help=(
+            "Text file: one channel URL, @handle, or playlist URL per line "
+            "(# comments / blanks ignored)"
+        ),
     )
-    p.add_argument("--days", type=int, default=DEFAULT_LOOKBACK_DAYS,
-                   help=f"For channel URLs: UTC rolling last N days (default: {DEFAULT_LOOKBACK_DAYS}). Ignored when --date / --ist-yesterday is set.")
+    p.add_argument(
+        "--days",
+        type=int,
+        default=DEFAULT_LOOKBACK_DAYS,
+        help=(
+            f"Lookback length in days (default: {DEFAULT_LOOKBACK_DAYS}). "
+            "For channel/playlist URLs this is a UTC rolling window; with "
+            "--date / --ist-yesterday it is how many IST calendar days the window spans."
+        ),
+    )
     p.add_argument(
         "--ist-yesterday",
         action="store_true",
-        help="Look back over the previous IST calendar day (midnight–midnight Asia/Kolkata) instead of UTC --days.",
+        help=(
+            "Look back over IST calendar days ending with the previous one "
+            "(midnight–midnight Asia/Kolkata, --days of them) instead of a UTC window."
+        ),
     )
     p.add_argument(
         "--date",
         metavar="YYYY-MM-DD",
         default=None,
-        help="IST content day to list/digest (overrides --days and --ist-yesterday).",
+        help=(
+            "IST content day to list/digest, i.e. the last day of the window "
+            "(overrides --ist-yesterday; --days sets how many days it spans)."
+        ),
     )
     p.add_argument(
         "--max-minutes",
@@ -2322,11 +3407,11 @@ def parse_args() -> argparse.Namespace:
             "Duration comes from yt-dlp; unknown duration is not skipped."
         ),
     )
-    p.add_argument("--model", default=OPENROUTER_MODEL, help=f"OpenRouter model id (default: {OPENROUTER_MODEL})")
+    p.add_argument("--model", default=DEFAULT_MODEL, help=f"LLM model id (default: {DEFAULT_MODEL})")
     p.add_argument("--lang", default="en", help="Preferred caption language code (default: en)")
     p.add_argument("--no-telegram", action="store_true", help="Print to terminal instead of Telegram")
     p.add_argument("--save-dir", default="summaries", help="Root folder for per-channel .md copies (default: ./summaries)")
-    p.add_argument("--whisper-model", default=None, help="Override the Groq Whisper model")
+    p.add_argument("--whisper-model", default=None, help="Override Groq or local Whisper model id")
     p.add_argument("--keep-audio", action="store_true", help="Keep the downloaded audio (debug)")
     p.add_argument(
         "--request-delay",
@@ -2363,9 +3448,9 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Rebuild the combined digest from on-disk summaries in the --days window "
-            "(or --date / --ist-yesterday IST content day). "
-            "(with --channels FILE, only those channels; otherwise scan summaries/<Channel>/). "
-            "Does not re-summarize videos."
+            "(or the IST days ending at --date / --ist-yesterday). "
+            "(with --channels FILE, only those channels/playlists; otherwise scan "
+            "summaries/<Source>/). Does not re-summarize videos."
         ),
     )
     p.add_argument(
@@ -2417,6 +3502,14 @@ def maybe_skip_video(
     """If a summary for this video id already exists, ensure it lives in channel_dir."""
     existing = find_existing_summary(video_id, channel_dir, save_root)
     if existing is None:
+        elsewhere = find_summary_in_other_folders(video_id, save_root, channel_dir)
+        if elsewhere is not None:
+            log(
+                f"SKIP duplicate {video_id}: already summarized under "
+                f"{elsewhere.parent.name}/{elsewhere.name}; not re-summarizing for "
+                f"{channel_dir.name}"
+            )
+            return elsewhere
         return None
     try:
         already_placed = (
@@ -2445,7 +3538,7 @@ def process_video(
     """Captions/Whisper → summarize → save .md → Telegram or print. Returns the saved path.
 
     Duration must already have been checked by the caller when possible. This
-    function refuses captions/Whisper/OpenRouter when duration is known to exceed
+    function refuses captions/Whisper/LLM when duration is known to exceed
     --max-minutes (no extra yt-dlp fetch here).
     """
     if duration_too_long(duration_s, args.max_minutes):
@@ -2459,9 +3552,38 @@ def process_video(
     title = meta["title"] or title_hint or video_id
     log(f"Video: {title}")
 
+    t0 = time.perf_counter()
     transcript, source = fetch_transcript(
         video_id, args.lang, keep_audio=args.keep_audio
     )
+    log(f"Captions/transcript wall {time.perf_counter() - t0:.1f}s via {source}")
+    return save_summary_from_transcript(
+        video_id,
+        args,
+        transcript=transcript,
+        source=source,
+        channel_dir=channel_dir,
+        title_hint=title_hint,
+        upload_dt=upload_dt,
+        notify_telegram=notify_telegram,
+        meta=meta,
+    )
+
+
+def save_summary_from_transcript(
+    video_id: str,
+    args: argparse.Namespace,
+    *,
+    transcript: str,
+    source: str,
+    channel_dir: Path,
+    title_hint: str = "",
+    upload_dt: datetime | None = None,
+    notify_telegram: bool = True,
+    meta: dict | None = None,
+) -> Path:
+    meta = meta or fetch_metadata(video_id)
+    title = meta.get("title") or title_hint or video_id
     source_label = {
         "transcript-api": "captions",
         "yt-dlp": "yt-dlp-subs",
@@ -2469,9 +3591,29 @@ def process_video(
 
     word_count = len(transcript.split())
     log(f"Transcript ready via {source_label} ({word_count} words). Summarizing with {args.model} ...")
-    summary = summarize(transcript, title, meta["author"], args.model)
+    t0 = time.perf_counter()
+    author = meta.get("author") or ""
+    n_bullets = bullet_target(word_count, reduce=word_count > effective_max_words_single_pass())
+    last_user = single_pass_user(title, author, n_bullets, transcript)
+    summary = summarize(transcript, title, author, args.model)
+    log(f"LLM summarize wall {time.perf_counter() - t0:.1f}s ({word_count} words)")
 
-    byline = f" - {meta['author']}" if meta["author"] else ""
+    def _retry() -> str:
+        return chat(
+            FINAL_SYSTEM,
+            last_user + "\n\nRedo. Start the first line with TL;DR: and follow the template exactly.",
+            args.model,
+            max_tokens=SUMMARY_MAX_TOKENS,
+        )
+
+    summary = finalize_summary(
+        summary,
+        transcript,
+        origin=f"{video_id} ({title[:60]})",
+        retry_fn=_retry,
+    )
+
+    byline = f" - {meta['author']}" if meta.get("author") else ""
     header = f"🎬 {title}{byline}\nhttps://youtu.be/{video_id}\n(summary via {source_label})\n\n"
     output = header + summary
 
@@ -2491,7 +3633,7 @@ def process_video(
 
 
 def _pause_before_captions(args: argparse.Namespace) -> None:
-    """Sleep before the caption API in a channel batch (not only after OpenRouter)."""
+    """Sleep before the caption API in a channel batch (not only after the LLM)."""
     cap = getattr(args, "caption_delay", None)
     if cap is None:
         delay = max(0.0, float(getattr(args, "request_delay", 0.0) or 0.0))
@@ -2503,67 +3645,116 @@ def _pause_before_captions(args: argparse.Namespace) -> None:
     time.sleep(delay)
 
 
-def run_channel(
+def _list_source_videos(
+    args: argparse.Namespace,
+    source_url: str,
+    save_root: Path,
+) -> tuple[list[dict], Path]:
+    """List one channel or playlist and return (videos, destination folder)."""
+    window = content_window_from_args(args)
+    pid = playlist_id(source_url)
+    if pid:
+        videos, title = list_recent_playlist_videos(source_url, args.days, window=window)
+        folder = channel_dir_for(save_root, playlist_folder_name(pid, title))
+        folder.mkdir(parents=True, exist_ok=True)
+        log(f"Playlist folder: {folder}")
+        write_playlist_marker(folder, pid, title, playlist_url(source_url))
+        return videos, folder
+
+    slug = channel_slug(source_url)
+    folder = channel_dir_for(save_root, slug)
+    folder.mkdir(parents=True, exist_ok=True)
+    log(f"Channel folder: {folder}")
+    migrate_legacy_summaries(save_root, folder, slug)
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+    return videos, folder
+
+
+def collect_one_channel(
     args: argparse.Namespace,
     channel_url: str,
     *,
     defer_telegram: bool = False,
-) -> tuple[int, int]:
+    seen_video_ids: set[str] | None = None,
+) -> tuple[list[VideoJob], dict[str, int]]:
+    """Phase 1 for one channel or playlist: list + captions. No Whisper GPU, no LLM.
+
+    `seen_video_ids` carries ids already queued earlier in this run so a video that
+    appears in both a playlist and a channel is summarized once.
+    """
     if args.days < 1:
         raise SummarizerError("--days must be >= 1")
     if args.max_minutes < 1:
         raise SummarizerError("--max-minutes must be >= 1")
 
     save_root = Path(args.save_dir)
-    slug = channel_slug(channel_url)
-    channel_dir = channel_dir_for(save_root, slug)
-    channel_dir.mkdir(parents=True, exist_ok=True)
-    log(f"Channel folder: {channel_dir}")
-    migrate_legacy_summaries(save_root, channel_dir, slug)
-
-    videos = list_recent_channel_videos(
-        channel_url, args.days, window=content_window_from_args(args)
-    )
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+    stats = {
+        "matched": len(videos),
+        "skipped_saved": 0,
+        "skipped_too_long": 0,
+        "skipped_duplicate": 0,
+        "failed": 0,
+    }
+    jobs: list[VideoJob] = []
     if not videos:
         log("Nothing to summarize.")
-        return 0, 0
+        return jobs, stats
 
-    ok, skipped, skipped_too_long, failed = 0, 0, 0, 0
-    saved_paths: list[Path] = []
     for i, video in enumerate(videos, 1):
         log(f"[{i}/{len(videos)}] {video['id']}  {video['title']}")
+        if seen_video_ids is not None:
+            if video["id"] in seen_video_ids:
+                stats["skipped_duplicate"] += 1
+                log(
+                    f"SKIP duplicate {video['id']}: already queued by an earlier "
+                    f"source in this run; not queuing it again for {channel_dir.name}"
+                )
+                continue
+            seen_video_ids.add(video["id"])
         already = maybe_skip_video(video["id"], video["title"], channel_dir, save_root)
         if already is not None:
-            skipped += 1
-            saved_paths.append(already)
+            stats["skipped_saved"] += 1
+            jobs.append(
+                VideoJob(
+                    video_id=video["id"],
+                    channel_url=channel_url,
+                    channel_dir=channel_dir,
+                    title_hint=video["title"],
+                    upload_dt=video.get("dt"),
+                    saved_path=already,
+                )
+            )
             continue
         dur, reason = skip_too_long_reason(
             video["id"], video.get("duration"), args.max_minutes, video["title"]
         )
         if reason:
-            skipped_too_long += 1
+            stats["skipped_too_long"] += 1
             log(f"SKIP {video['id']}: {reason}")
             continue
-        # Pace YouTube timedtext *before* the caption API (listing just hit YouTube).
         _pause_before_captions(args)
+        job = VideoJob(
+            video_id=video["id"],
+            channel_url=channel_url,
+            channel_dir=channel_dir,
+            title_hint=video["title"],
+            upload_dt=video.get("dt"),
+            duration_s=dur,
+            notify_telegram=not defer_telegram,
+        )
         try:
-            saved_paths.append(
-                process_video(
-                    video["id"],
-                    args,
-                    channel_dir=channel_dir,
-                    title_hint=video["title"],
-                    upload_dt=video.get("dt"),
-                    duration_s=dur,
-                    notify_telegram=not defer_telegram,
-                )
-            )
-            ok += 1
+            text, source, needs_whisper = acquire_transcript(video["id"], args.lang)
+            job.transcript = text
+            job.source = source
+            job.needs_whisper = needs_whisper
         except RateLimitError as e:
-            failed += 1
+            stats["failed"] += 1
+            job.failed = str(e)
             log(f"SKIP rate-limit {video['id']}: {e}")
         except SummarizerError as e:
-            failed += 1
+            stats["failed"] += 1
+            job.failed = str(e)
             log(f"FAILED {video['id']}: {e}")
             append_runtime_error(
                 "yt_summarize",
@@ -2571,42 +3762,178 @@ def run_channel(
                 traceback.format_exc(),
             )
         except Exception as e:
-            failed += 1
-            log(f"FAILED {video['id']}: {type(e).__name__}: {e}")
+            stats["failed"] += 1
+            job.failed = f"{type(e).__name__}: {e}"
+            log(f"FAILED {video['id']}: {job.failed}")
             append_runtime_error(
                 "yt_summarize",
-                f"{video['id']}: {type(e).__name__}: {e}",
+                f"{video['id']}: {job.failed}",
                 traceback.format_exc(),
             )
-
-    log(
-        f"Channel run complete: {ok} summarized, {skipped} skipped (already saved), "
-        f"{skipped_too_long} skipped (too long), {failed} failed, {len(videos)} matched."
-    )
-    for path in saved_paths:
-        log(f"  saved {path}")
-    return (1 if failed and ok == 0 and skipped == 0 else 0), ok
+        jobs.append(job)
+    return jobs, stats
 
 
-def run_channels_file(args: argparse.Namespace, *, auto_digest: bool | None = None) -> tuple[int, int]:
+def collect_all_channels(args: argparse.Namespace) -> tuple[list[VideoJob], dict[str, int]]:
+    """Phase 1: captions for every channel / playlist (no GPU)."""
     channels = parse_channels_file(Path(args.channels))
-    log(f"{len(channels)} channel(s) from {args.channels}")
-    worst = 0
-    newly = 0
+    log(f"{len(channels)} source(s) from {args.channels}")
+    all_jobs: list[VideoJob] = []
+    totals = {
+        "matched": 0,
+        "skipped_saved": 0,
+        "skipped_too_long": 0,
+        "skipped_duplicate": 0,
+        "failed": 0,
+    }
+    seen_video_ids: set[str] = set()
     for i, ch in enumerate(channels):
         if i > 0:
             delay = max(0.0, float(args.channel_delay))
             if delay > 0:
-                log(f"Waiting {delay:g}s before next channel ...")
+                log(f"Waiting {delay:g}s before next source ...")
                 time.sleep(delay)
-        log(f"=== Channel {i + 1}/{len(channels)}: {ch} ===")
-        rc, n = run_channel(args, ch, defer_telegram=True)
-        newly += n
-        if rc != 0:
-            worst = rc
+        kind = "Playlist" if is_playlist_target(ch) else "Channel"
+        log(f"=== {kind} {i + 1}/{len(channels)}: {ch} ===")
+        jobs, stats = collect_one_channel(
+            args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        )
+        all_jobs.extend(jobs)
+        for k, v in stats.items():
+            totals[k] = totals.get(k, 0) + v
+    if totals["skipped_duplicate"]:
+        log(f"{totals['skipped_duplicate']} video(s) skipped as duplicates across sources.")
+    return all_jobs, totals
+
+
+def run_whisper_jobs(jobs: list[VideoJob], *, keep_audio: bool = False) -> None:
+    """Phase 2: all queued Whisper jobs (GPU, Whisper only)."""
+    queued = [j for j in jobs if j.needs_whisper and not j.failed and not j.saved_path]
+    if not queued:
+        log("Phase 2: no Whisper jobs queued.")
+        return
+    log(f"Phase 2: {len(queued)} Whisper job(s) (GPU: Whisper only).")
+    for job in queued:
+        try:
+            log(f"Whisper {job.video_id} ...")
+            job.transcript = filter_transcript(
+                whisper_fallback(job.video_id, keep_audio=keep_audio),
+                video_id=job.video_id,
+                cues=None,
+            )
+            job.source = "whisper"
+            job.needs_whisper = False
+        except RateLimitError as e:
+            job.failed = str(e)
+            log(f"SKIP rate-limit {job.video_id}: {e}")
+        except SummarizerError as e:
+            job.failed = str(e)
+            log(f"FAILED {job.video_id}: {e}")
+            append_runtime_error(
+                "yt_summarize",
+                f"{job.video_id}: {e}",
+                traceback.format_exc(),
+            )
+        except Exception as e:
+            job.failed = f"{type(e).__name__}: {e}"
+            log(f"FAILED {job.video_id}: {job.failed}")
+            append_runtime_error(
+                "yt_summarize",
+                f"{job.video_id}: {job.failed}",
+                traceback.format_exc(),
+            )
+
+
+def summarize_jobs(jobs: list[VideoJob], args: argparse.Namespace) -> tuple[int, int]:
+    """Phase 3: summarize every job that has a transcript (GPU: Ollama only)."""
+    pending = [
+        j
+        for j in jobs
+        if j.transcript and not j.failed and j.saved_path is None
+    ]
+    log(f"Phase 3: summarizing {len(pending)} video(s) (GPU: Ollama / LLM only).")
+    ok = 0
+    failed = 0
+    for job in pending:
+        try:
+            job.meta = fetch_metadata(job.video_id)
+            job.saved_path = save_summary_from_transcript(
+                job.video_id,
+                args,
+                transcript=job.transcript,
+                source=job.source,
+                channel_dir=job.channel_dir,
+                title_hint=job.title_hint,
+                upload_dt=job.upload_dt,
+                notify_telegram=job.notify_telegram,
+                meta=job.meta,
+            )
+            ok += 1
+        except RateLimitError as e:
+            failed += 1
+            job.failed = str(e)
+            log(f"SKIP rate-limit {job.video_id}: {e}")
+        except SummarizerError as e:
+            failed += 1
+            job.failed = str(e)
+            log(f"FAILED {job.video_id}: {e}")
+            append_runtime_error(
+                "yt_summarize",
+                f"{job.video_id}: {e}",
+                traceback.format_exc(),
+            )
+        except Exception as e:
+            failed += 1
+            job.failed = f"{type(e).__name__}: {e}"
+            log(f"FAILED {job.video_id}: {job.failed}")
+            append_runtime_error(
+                "yt_summarize",
+                f"{job.video_id}: {job.failed}",
+                traceback.format_exc(),
+            )
+    skipped = sum(1 for j in jobs if j.saved_path is not None and not j.transcript)
+    failed_total = sum(1 for j in jobs if j.failed)
+    log(
+        f"Channel run complete: {ok} summarized, {skipped} skipped (already saved), "
+        f"{failed_total} failed, {len(jobs)} matched."
+    )
+    for job in jobs:
+        if job.saved_path:
+            log(f"  saved {job.saved_path}")
+    worst = 1 if failed_total and ok == 0 and skipped == 0 else 0
+    return worst, ok
+
+
+def run_channel(
+    args: argparse.Namespace,
+    channel_url: str,
+    *,
+    defer_telegram: bool = False,
+) -> tuple[int, int]:
+    jobs, _stats = collect_one_channel(args, channel_url, defer_telegram=defer_telegram)
+    run_whisper_jobs(jobs, keep_audio=args.keep_audio)
+    unload_whisper()
+    return summarize_jobs(jobs, args)
+
+
+def run_channels_file(args: argparse.Namespace, *, auto_digest: bool | None = None) -> tuple[int, int]:
+    log("Phase 1: captions for all channels (no GPU).")
+    t1 = time.perf_counter()
+    jobs, _totals = collect_all_channels(args)
+    log(f"Phase 1 captions wall {time.perf_counter() - t1:.1f}s")
+    log("Phase 2: queued Whisper jobs, then unload Whisper.")
+    t2 = time.perf_counter()
+    run_whisper_jobs(jobs, keep_audio=args.keep_audio)
+    unload_whisper()
+    log(f"Phase 2 whisper wall {time.perf_counter() - t2:.1f}s")
+    log("Phase 3: summarize (Ollama / LLM).")
+    t3 = time.perf_counter()
+    worst, newly = summarize_jobs(jobs, args)
+    log(f"Phase 3 summarize wall {time.perf_counter() - t3:.1f}s (newly={newly})")
     if auto_digest is None:
         auto_digest = not bool(getattr(args, "no_auto_digest", False))
     if newly >= 1 and auto_digest:
+        channels = parse_channels_file(Path(args.channels))
         log(f"{newly} video(s) newly summarized this run; building daily digest ...")
         build_and_deliver_digest(args, channel_urls=channels)
     elif newly >= 1:
@@ -2650,6 +3977,7 @@ def main() -> int:
     if args.whisper_model:
         global GROQ_WHISPER_MODEL
         GROQ_WHISPER_MODEL = args.whisper_model.strip()
+        os.environ["WHISPER_MODEL"] = GROQ_WHISPER_MODEL
     global MAX_RETRIES
     MAX_RETRIES = max(0, int(args.max_retries))
     if args.max_minutes < 1:
@@ -2673,7 +4001,7 @@ def main() -> int:
     if args.channels:
         rc, _ = run_channels_file(args)
         return rc
-    if is_channel_target(args.url):
+    if is_listing_target(args.url):
         rc, _ = run_channel(args, args.url)
         return rc
     return run_single_video(args)

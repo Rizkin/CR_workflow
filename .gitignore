@@ -11,7 +11,8 @@ __pycache__/
 *$py.class
 
 # Logs (keep logs/.gitignore)
-logs/*.log
+logs/*
+!logs/.gitignore
 
 # OS junk
 .DS_Store
@@ -19,3 +20,6 @@ Thumbs.db
 desktop.ini
 # Generated summaries
 summaries/
+
+# Experiment leftovers
+_compare_park/

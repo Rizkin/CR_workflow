@@ -3,7 +3,8 @@
 analyst_brief.py — Daily Digest → Analyst Brief.
 
 Reads a digest_YYYYMMDD.docx (H2 source sections + TL;DR), segments and
-enriches items via OpenRouter, then renders deterministic Obsidian markdown.
+enriches items via Ollama (OpenRouter optional fallback), then renders
+deterministic Obsidian markdown.
 
 Usage:
     python analyst_brief.py summaries/digest_20260825.docx
@@ -14,7 +15,8 @@ Output (default): summaries/analyst-brief-YYYY-MM-DD.md next to the digest.
 Re-running the same input writes the same path (content may vary slightly).
 
 Does not fetch YouTube, does not invent market levels.
-Uses OPENROUTER_API_KEY / OPENROUTER_MODEL from .env (same keys as yt_summarize.py).
+Uses Ollama qwen3.5:2b by default (LLM_BACKEND=ollama). OpenRouter is optional
+fallback if Ollama is down or LLM_BACKEND=openrouter.
 Pass --telegram to sendDocument the brief only (never the digest).
 """
 
@@ -30,7 +32,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from brief_core import (  # noqa: E402
-    OPENROUTER_MODEL,
+    DEFAULT_MODEL,
     BriefError,
     _configure_stdio,
     default_output_path,
@@ -58,8 +60,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--model",
-        default=OPENROUTER_MODEL,
-        help="OpenRouter model id (default: OPENROUTER_MODEL from .env)",
+        default=DEFAULT_MODEL,
+        help="LLM model id (default: OLLAMA_MODEL / OPENROUTER_MODEL from .env)",
     )
     p.add_argument(
         "--date",

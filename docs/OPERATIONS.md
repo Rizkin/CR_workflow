@@ -14,19 +14,34 @@ copy env.example .env   # once; then fill key values in .env (never commit it)
 
 | Command | What it does |
 | --- | --- |
-| `.\.venv\Scripts\python.exe daily_run.py --dry-run` | Print IST window and output paths; no YouTube, OpenRouter, Telegram, or CSV write |
+| `.\.venv\Scripts\python.exe daily_run.py --dry-run` | Print the 1-day IST window and output paths; no YouTube, Ollama, OpenRouter, Telegram, or CSV write |
 | `.\.venv\Scripts\python.exe daily_run.py --once` | Full job now (does not change the Scheduled Task time) |
 | `.\.venv\Scripts\python.exe daily_run.py --date 2026-08-25` | Same stack for a specific IST content day |
 | `.\.venv\Scripts\python.exe daily_run.py --once --no-telegram` | Write files; skip brief send and failure pings |
 | `.\.venv\Scripts\python.exe yt_summarize.py VIDEO_ID --no-telegram` | One video, print locally |
-| `.\.venv\Scripts\python.exe yt_summarize.py --channels channels.txt --no-telegram` | Channel pass; digest local if anything new |
+| `.\.venv\Scripts\python.exe yt_summarize.py --channels channels.txt --no-telegram` | Channel + playlist pass (1-day lookback); digest local if anything new |
+| `.\.venv\Scripts\python.exe test_playlists.py` | Playlist detection/listing/foldering + dedupe unit tests (mocked yt-dlp) |
 | `.\.venv\Scripts\python.exe yt_summarize.py --digest --date 2026-08-25` | Rebuild digest from on-disk summaries |
 | `.\.venv\Scripts\python.exe analyst_brief.py summaries\digest_20260825.docx` | Brief only (no YouTube) |
 | `.\.venv\Scripts\python.exe test_token_usage.py` | IST window + CSV unit tests |
-| `.\.venv\Scripts\python.exe test_captions.py` | Caption 429 vs missing-track classification |
+| `.\.venv\Scripts\python.exe test_captions.py` | Caption 429 vs missing-track classification; Whisper provider order |
 | `.\.venv\Scripts\python.exe test_error_log.py` | Redaction + stub/recovered unit tests |
+| `.\.venv\Scripts\python.exe test_llm_client.py` | Mocked Ollama chat, JSON format, preflight without fallback key |
 
-Already-saved per-video `.md` files are skipped (no re-summarize). Do not re-run a full channel scrape or OpenRouter digest/brief just to inspect docs. After a YouTube **429 / IpBlocked** on captions, **wait** (tens of minutes to hours) before rerunning the 14-video job — a tight rerun makes the block worse.
+Already-saved per-video `.md` files are skipped (no re-summarize). Do not re-run a full channel scrape or digest/brief just to inspect docs. After a YouTube **429 / IpBlocked** on captions, **wait** (tens of minutes to hours) before rerunning the 14-video job — a tight rerun makes the block worse.
+
+## GPU phases (RTX 3050 4GB)
+
+Never run Whisper and Ollama on the GPU at the same time.
+
+0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only).
+1. **Captions** — all videos, no GPU.
+2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
+3. **Ollama** — per-video summarize, digest, analyst brief.
+
+Keep the Ollama Windows app / `ollama serve` running overnight. Laptop AC + logged-on policy is unchanged.
+
+On the RTX 3050 Laptop (4GB VRAM), send explicit Ollama `options`: `OLLAMA_NUM_CTX` (default **24576**) and `OLLAMA_NUM_GPU` (default **99** — full offload for qwen3.5:2b). `ollama ps` PROCESSOR % is **VRAM vs RAM**, not a utilization slider and not exactly layer %. Local summaries single-pass up to ~20k words at that ctx. Chat requests set `think: false` by default so Qwen3.5 returns `message.content`. `OLLAMA_THINK=true` is summaries-only; JSON/brief calls always send `think: false` because CoT empties `content` and breaks `format=json`. Empty content with think on retries once with think off.
 
 ## Task Scheduler
 
@@ -67,14 +82,14 @@ If the Python job **exits non-zero** (API error, crash, Telegram `sendDocument` 
 
 ## `token_usage.csv`
 
-Path: `d:\CR_workflow\token_usage.csv`. One row per IST **content** day (the day the 7:00 a.m. job covers, i.e. yesterday IST). Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. A second run on the same day **adds** tokens. Counts come from OpenRouter usage; Groq is not logged.
+Path: `d:\CR_workflow\token_usage.csv`. One row per IST **content** day (the day the 7:00 a.m. job covers, i.e. yesterday IST). Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. A second run on the same day **adds** tokens. Ollama counts tokens with **usd_est 0**. OpenRouter fallback tokens still estimate USD. Whisper is not logged.
 
 ## Logs
 
 | File | What |
 | --- | --- |
 | `logs/daily_YYYYMMDD.log` | Full job stdout/stderr for that **run-morning** IST date (tee from `daily_run`) |
-| `logs/errors.log` | Append-only runtime errors: uncaught exceptions, failed Telegram send of the brief, OpenRouter hard failures. Secrets redacted. |
+| `logs/errors.log` | Append-only runtime errors: uncaught exceptions, failed Telegram send of the brief, LLM hard failures. Secrets redacted. |
 | `docs/ERROR_LOG.md` | Human journal (newest first). Scripts add **open stubs** on job failure; successful `daily_run` marks the latest `daily_run` open stub **recovered**. Full RCA is written when debugging. |
 
 `logs/` gitignores log contents; keep `.gitignore` itself.
@@ -85,7 +100,12 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 **Required for summarization / brief**
 
-- `OPENROUTER_API_KEY`
+- Ollama running with `OLLAMA_MODEL` (default `qwen3.5:2b`)
+- `LLM_BACKEND` (optional; default `ollama`)
+
+**Optional OpenRouter fallback**
+
+- `OPENROUTER_API_KEY` — only if Ollama is down or `LLM_BACKEND=openrouter`
 - `OPENROUTER_MODEL` (optional; default `anthropic/claude-haiku-4.5`)
 
 **Telegram (delivery + failure ping)**
@@ -95,12 +115,16 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 **Whisper fallback (last resort)**
 
-- `GROQ_API_KEY` — optional. Used when captions are truly missing, or after timedtext 429 **and** yt-dlp `.vtt` still fail. If unset on a 429, that video is skipped with “YouTube rate-limited captions” (batch continues).
+- `WHISPER_PYTHON` — existing faster-whisper interpreter (Substack archiver venv on this laptop)
+- `WHISPER_CLI` — optional command with `{input}` and `{output}`
+- `WHISPER_MODEL` (default `large-v3-turbo`), `WHISPER_COMPUTE_TYPE` (default `int8_float16`)
+- `GROQ_API_KEY` — optional after local Whisper fails, or when local is unset. If unset on a 429 and local Whisper is also unset, that video is skipped with “YouTube rate-limited captions” (batch continues).
 - `GROQ_WHISPER_MODEL`
 
 **Optional tuning (see `env.example`)**
 
-- `MAX_WORDS_SINGLE_PASS`, `AUDIO_SEGMENT_SECONDS`
+- `OLLAMA_NUM_CTX` (default **24576**), `OLLAMA_NUM_GPU` (default **99**), `OLLAMA_THINK` (default off; summaries only)
+- `MAX_WORDS_SINGLE_PASS` (cloud, default **14000**), `OLLAMA_MAX_WORDS_SINGLE_PASS` (default **20000**), `AUDIO_SEGMENT_SECONDS`
 - `REQUEST_DELAY_SECONDS` (default **15**), `CAPTION_DELAY_SECONDS` (default same; sleep **before** each caption API in a channel batch), `CHANNEL_DELAY_SECONDS` (default **15**), `MAX_RETRIES`, `CAPTION_MAX_RETRIES` (default **4** → 5 timedtext attempts), `CAPTION_BACKOFF_MIN_SECONDS` / `CAPTION_BACKOFF_MAX_SECONDS` (15s–120s), `CHANNEL_INSPECT_LIMIT`
 - `MAX_VIDEO_MINUTES`
 - `OPENROUTER_PRICE_IN_PER_M`, `OPENROUTER_PRICE_OUT_PER_M`

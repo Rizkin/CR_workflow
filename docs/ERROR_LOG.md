@@ -3,7 +3,7 @@
 Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 **Who writes what**
-- Scripts auto-append **open stubs** on job-level failures, and append the same events (plus OpenRouter hard failures and failed Telegram sends of the analyst brief) to `logs/errors.log`. API keys, bot tokens, and chat ids are redacted.
+- Scripts auto-append **open stubs** on job-level failures, and append the same events (plus LLM hard failures and failed Telegram sends of the analyst brief) to `logs/errors.log`. API keys, bot tokens, and chat ids are redacted.
 - If a later **`daily_run` succeeds** (exit 0) while the latest `daily_run` stub is still **open stub**, scripts mark that stub **recovered**. That means the job ran to completion, not that the root cause is proven.
 - Full RCA (symptom / impact / root cause / fix) is written when we debug in chat. Past issues from this project are backfilled below as **fixed**.
 
@@ -15,7 +15,260 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 <!-- entries -->
 
-## 2026-08-28 07:16:18 IST — daily_run exception (open stub)
+## 2026-09-12 14:22:17 IST — daily_run exception (open stub)
+
+- **Date:** 2026-09-12 14:22:17 IST
+- **Pipeline:** daily_run
+- **Symptom:** No items survived segmentation/enrichment.
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** open stub
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 504, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 223, in run_job
+    markdown, meta = run_pipeline(
+                     ~~~~~~~~~~~~^
+        docx_path, model=ns.model, date_override=content_day.isoformat()
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\brief_core.py", line 1206, in run_pipeline
+    raise BriefError("No items survived segmentation/enrichment.")
+brief_core.BriefError: No items survived segmentation/enrichment.
+```
+
+## 2026-09-12 07:01:40 IST — daily_run exception (recovered)
+
+- **Date:** 2026-09-12 07:01:40 IST
+- **Pipeline:** daily_run
+- **Symptom:** yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos: ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getadd
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-09-12 12:26:31 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 504, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 200, in run_job
+    rc, newly = yts.run_channels_file(ns, auto_digest=False)
+                ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3506, in run_channels_file
+    jobs, _totals = collect_all_channels(args)
+                    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3386, in collect_all_channels
+    jobs, stats = collect_one_channel(
+                  ~~~~~~~~~~~~~~~~~~~^
+        args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\yt_summarize.py", line 3279, in collect_one_channel
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+                          ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3257, in _list_source_videos
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+  File "D:\CR_workflow\yt_summarize.py", line 834, in list_recent_channel_videos
+    entries = _flat_channel_entries(videos_url, CHANNEL_INSPECT_LIMIT)
+  File "D:\CR_workflow\yt_summarize.py", line 660, in _flat_channel_entries
+    raise SummarizerError(f"yt-dlp failed to list videos for {videos_url}:\n{err}")
+yt_summarize.SummarizerError: yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos:
+ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
+```
+
+## 2026-09-12 00:57:09 IST — daily_run exception (recovered)
+
+- **Date:** 2026-09-12 00:57:09 IST
+- **Pipeline:** daily_run
+- **Symptom:** yt-dlp failed to list videos for https://www.youtube.com/@wgowshipping/videos: ERROR: [youtube:tab] @wgowshipping/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-09-12 13:15:06 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 504, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 200, in run_job
+    rc, newly = yts.run_channels_file(ns, auto_digest=False)
+                ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3506, in run_channels_file
+    jobs, _totals = collect_all_channels(args)
+                    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3386, in collect_all_channels
+    jobs, stats = collect_one_channel(
+                  ~~~~~~~~~~~~~~~~~~~^
+        args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\yt_summarize.py", line 3279, in collect_one_channel
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+                          ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3257, in _list_source_videos
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+  File "D:\CR_workflow\yt_summarize.py", line 834, in list_recent_channel_videos
+    entries = _flat_channel_entries(videos_url, CHANNEL_INSPECT_LIMIT)
+  File "D:\CR_workflow\yt_summarize.py", line 660, in _flat_channel_entries
+    raise SummarizerError(f"yt-dlp failed to list videos for {videos_url}:\n{err}")
+yt_summarize.SummarizerError: yt-dlp failed to list videos for https://www.youtube.com/@wgowshipping/videos:
+ERROR: [youtube:tab] @wgowshipping/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
+```
+
+## 2026-09-12 00:47:57 IST — daily_run exception (recovered)
+
+- **Date:** 2026-09-12 00:47:57 IST
+- **Pipeline:** daily_run
+- **Symptom:** yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos: ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getadd
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-09-12 13:28:16 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 504, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 200, in run_job
+    rc, newly = yts.run_channels_file(ns, auto_digest=False)
+                ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3506, in run_channels_file
+    jobs, _totals = collect_all_channels(args)
+                    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3386, in collect_all_channels
+    jobs, stats = collect_one_channel(
+                  ~~~~~~~~~~~~~~~~~~~^
+        args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\yt_summarize.py", line 3279, in collect_one_channel
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+                          ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3257, in _list_source_videos
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+  File "D:\CR_workflow\yt_summarize.py", line 834, in list_recent_channel_videos
+    entries = _flat_channel_entries(videos_url, CHANNEL_INSPECT_LIMIT)
+  File "D:\CR_workflow\yt_summarize.py", line 660, in _flat_channel_entries
+    raise SummarizerError(f"yt-dlp failed to list videos for {videos_url}:\n{err}")
+yt_summarize.SummarizerError: yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos:
+ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
+```
+
+## 2026-09-12 00:28:53 IST — daily_run exception (open stub)
+
+- **Date:** 2026-09-12 00:28:53 IST
+- **Pipeline:** daily_run
+- **Symptom:** yt-dlp failed to fetch upload dates: ortError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)")) ERROR: [youtube] CJE3YWA4LLk: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** open stub
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 504, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 200, in run_job
+    rc, newly = yts.run_channels_file(ns, auto_digest=False)
+                ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3482, in run_channels_file
+    jobs, _totals = collect_all_channels(args)
+                    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3362, in collect_all_channels
+    jobs, stats = collect_one_channel(
+                  ~~~~~~~~~~~~~~~~~~~^
+        args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\yt_summarize.py", line 3255, in collect_one_channel
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+                          ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3233, in _list_source_videos
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+  File "D:\CR_workflow\yt_summarize.py", line 815, in list_recent_channel_videos
+    return _match_videos_in_window(ids, titles, days, window, cutoff, newest_first=True)
+  File "D:\CR_workflow\yt_summarize.py", line 742, in _match_videos_in_window
+    meta = _fetch_upload_meta(batch)
+  File "D:\CR_workflow\yt_summarize.py", line 664, in _fetch_upload_meta
+    raise SummarizerError(f"yt-dlp failed to fetch upload dates:\n{err}")
+yt_summarize.SummarizerError: yt-dlp failed to fetch upload dates:
+ortError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
+ERROR: [youtube] CJE3YWA4LLk: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
+ERROR: [youtube] BW9n619JbQI: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
+```
+
+## 2026-09-11 — local LLM migration (note)
+
+- **Date:** 2026-09-11
+- **Pipeline:** daily_run
+- **Symptom:** n/a (planned switch off OpenRouter as primary)
+- **Impact:** Daily job now defaults to Ollama `qwen2.5:7b` for summarize / digest / brief. OpenRouter is optional fallback. Whisper uses the existing Substack faster-whisper venv first.
+- **Root cause:** n/a
+- **Fix:** Shared `llm_client.py`; `whisper_local.py` subprocess; `daily_run` GPU phases: captions → Whisper → unload → Ollama. Preflight fails if Ollama is down and no OpenRouter key.
+- **Files touched:** `llm_client.py`, `whisper_local.py`, `yt_summarize.py`, `brief_core.py`, `daily_run.py`, `token_usage.py`, `env.example`, docs, tests
+- **Status:** note
+
+## 2026-09-05 08:10:20 IST — daily_run exception (recovered)
+
+- **Date:** 2026-09-05 08:10:20 IST
+- **Pipeline:** daily_run
+- **Symptom:** No items survived segmentation/enrichment.
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-09-06 07:13:27 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 473, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 195, in run_job
+    markdown, meta = run_pipeline(
+                     ~~~~~~~~~~~~^
+        docx_path, model=ns.model, date_override=content_day.isoformat()
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\brief_core.py", line 1111, in run_pipeline
+    raise BriefError("No items survived segmentation/enrichment.")
+brief_core.BriefError: No items survived segmentation/enrichment.
+```
+
+## 2026-08-29 07:19:14 IST — daily_run exception (recovered)
+
+- **Date:** 2026-08-29 07:19:14 IST
+- **Pipeline:** daily_run
+- **Symptom:** daily_run failed
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-08-31 22:18:24 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+(none)
+```
+
+## 2026-08-28 07:16:18 IST — daily_run exception (recovered)
 
 - **Date:** 2026-08-28 07:16:18 IST
 - **Pipeline:** daily_run
@@ -24,7 +277,8 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 - **Root cause:** *(stub — not yet diagnosed)*
 - **Fix:** *(pending)*
 - **Files touched:** —
-- **Status:** open stub
+- **Status:** recovered
+- **Recovery:** 2026-09-01 07:11:18 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
 - **Traceback summary:**
 ```
 (none)

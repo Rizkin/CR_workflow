@@ -1,13 +1,16 @@
-"""OpenRouter token usage accumulator, CSV upsert, and IST calendar helpers.
+"""LLM token usage accumulator, CSV upsert, and IST calendar helpers.
 
 One CSV row per IST *content* day (the calendar day covered by a 7:00 a.m. IST run,
 i.e. yesterday IST). A second run on the same content day ADDS tokens into that row.
 
-USD estimate = tokens × OpenRouter list price for OPENROUTER_MODEL.
-Default anthropic/claude-haiku-4.5 (verified Aug 2026 against OpenRouter listings):
+CSV columns stay: date,prompt_tokens,completion_tokens,total_tokens,usd_est,model.
+
+- OpenRouter: usage.prompt_tokens / usage.completion_tokens; USD = tokens × list price.
+- Ollama: prompt_eval_count / eval_count; usd_est delta is 0 (local).
+Default anthropic/claude-haiku-4.5 list (verified Aug 2026 against OpenRouter listings):
   $1 per million input tokens, $5 per million output tokens.
 Override with OPENROUTER_PRICE_IN_PER_M / OPENROUTER_PRICE_OUT_PER_M so prices can
-be updated without code changes. Groq Whisper usage is not logged.
+be updated without code changes. Whisper (local / Groq / OpenRouter STT) is not logged.
 """
 
 from __future__ import annotations
@@ -28,6 +31,10 @@ except ZoneInfoNotFoundError:
     # Windows CPython often lacks IANA tzdata. IST has no DST, so UTC+05:30 is exact.
     IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 
+# How many IST calendar days a listing/digest window covers, ending with the content day.
+# 1 means the 7:00 a.m. run reaches back to midnight one day before this morning's midnight.
+DEFAULT_LOOKBACK_DAYS = 1
+
 # OpenRouter list prices (USD per 1M tokens) for anthropic/claude-haiku-4.5 as of Aug 2026.
 # https://openrouter.ai/models — update via env if the listing changes.
 DEFAULT_PRICE_IN_PER_M = 1.0
@@ -47,6 +54,8 @@ DEFAULT_CSV_PATH = ROOT / "token_usage.csv"
 
 _prompt = 0
 _completion = 0
+_billable_prompt = 0
+_billable_completion = 0
 _models: list[str] = []
 
 
@@ -87,22 +96,47 @@ def parse_iso_date(value: str) -> date:
     return datetime.strptime(value.strip(), "%Y-%m-%d").date()
 
 
-def ist_content_window(content_day: date) -> tuple[datetime, datetime]:
-    """Midnight–midnight Asia/Kolkata for one IST calendar day: [start, end)."""
-    start = datetime(content_day.year, content_day.month, content_day.day, tzinfo=IST)
-    return start, start + timedelta(days=1)
+def _lookback(lookback_days: int | None) -> int:
+    if lookback_days is None:
+        return DEFAULT_LOOKBACK_DAYS
+    return max(1, int(lookback_days))
 
 
-def ist_yesterday_window(when: datetime | None = None) -> tuple[datetime, datetime, date]:
-    """Previous IST calendar day relative to `when` (default: now).
+def ist_content_window(
+    content_day: date,
+    lookback_days: int | None = None,
+) -> tuple[datetime, datetime]:
+    """Midnight–midnight Asia/Kolkata [start, end) ending at the end of `content_day`.
 
-    A 7:00 a.m. IST run on 26 Aug covers videos published
-    25 Aug 00:00 ≤ t < 26 Aug 00:00 Asia/Kolkata. Filenames and CSV use 2026-08-25.
+    The window spans `lookback_days` IST calendar days (default DEFAULT_LOOKBACK_DAYS),
+    so content day 25 Aug with 1 day covers 25 Aug 00:00 ≤ t < 26 Aug 00:00 IST.
+    """
+    end = datetime(content_day.year, content_day.month, content_day.day, tzinfo=IST)
+    end += timedelta(days=1)
+    return end - timedelta(days=_lookback(lookback_days)), end
+
+
+def ist_content_days(content_day: date, lookback_days: int | None = None) -> list[date]:
+    """IST calendar days covered by `ist_content_window`, oldest first."""
+    days = _lookback(lookback_days)
+    return [content_day - timedelta(days=n) for n in range(days - 1, -1, -1)]
+
+
+def ist_yesterday_window(
+    when: datetime | None = None,
+    lookback_days: int | None = None,
+) -> tuple[datetime, datetime, date]:
+    """Lookback window ending at IST midnight of `when`'s day (default: now).
+
+    A 7:00 a.m. IST run on 26 Aug with the 1-day default covers videos published
+    25 Aug 00:00 ≤ t < 26 Aug 00:00 Asia/Kolkata. The content day (filenames, CSV)
+    stays the previous IST calendar day, 2026-08-25.
     """
     now = ist_now(when)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    start = today_start - timedelta(days=1)
-    return start, today_start, start.date()
+    content_day = (today_start - timedelta(days=1)).date()
+    start = today_start - timedelta(days=_lookback(lookback_days))
+    return start, today_start, content_day
 
 
 def ist_morning_log_stamp(when: datetime | None = None) -> str:
@@ -123,9 +157,11 @@ def in_ist_window(dt: datetime, start: datetime, end: datetime) -> str:
 
 
 def reset_usage() -> None:
-    global _prompt, _completion, _models
+    global _prompt, _completion, _billable_prompt, _billable_completion, _models
     _prompt = 0
     _completion = 0
+    _billable_prompt = 0
+    _billable_completion = 0
     _models = []
 
 
@@ -133,28 +169,64 @@ def current_usage() -> tuple[int, int, str]:
     return _prompt, _completion, "; ".join(_models)
 
 
-def record_openrouter_usage(data: dict, model: str = "") -> None:
-    """Add usage.prompt_tokens / usage.completion_tokens from an OpenRouter JSON body."""
-    global _prompt, _completion
+def parse_usage_counts(data: dict, backend: str = "") -> tuple[int, int]:
+    """Return (prompt, completion) from an Ollama or OpenRouter JSON body."""
     if not isinstance(data, dict):
-        return
+        return 0, 0
+    kind = (backend or "").strip().lower()
+    if kind == "openrouter":
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return 0, 0
+        try:
+            prompt = int(usage.get("prompt_tokens") or 0)
+            completion = int(usage.get("completion_tokens") or 0)
+        except (TypeError, ValueError):
+            return 0, 0
+        return max(0, prompt), max(0, completion)
+    if kind == "ollama" or "prompt_eval_count" in data or "eval_count" in data:
+        try:
+            prompt = int(data.get("prompt_eval_count") or 0)
+            completion = int(data.get("eval_count") or 0)
+        except (TypeError, ValueError):
+            return 0, 0
+        return max(0, prompt), max(0, completion)
     usage = data.get("usage")
     if not isinstance(usage, dict):
-        return
+        return 0, 0
     try:
         prompt = int(usage.get("prompt_tokens") or 0)
         completion = int(usage.get("completion_tokens") or 0)
     except (TypeError, ValueError):
+        return 0, 0
+    return max(0, prompt), max(0, completion)
+
+
+def record_llm_usage(data: dict, model: str = "", *, backend: str = "") -> None:
+    """Accumulate prompt/completion tokens. Ollama counts toward totals but not USD."""
+    global _prompt, _completion, _billable_prompt, _billable_completion
+    kind = (backend or "").strip().lower()
+    if not kind:
+        if isinstance(data, dict) and ("prompt_eval_count" in data or "eval_count" in data):
+            kind = "ollama"
+        else:
+            kind = "openrouter"
+    prompt, completion = parse_usage_counts(data, kind)
+    if prompt == 0 and completion == 0:
         return
-    if prompt < 0:
-        prompt = 0
-    if completion < 0:
-        completion = 0
     _prompt += prompt
     _completion += completion
+    if kind != "ollama":
+        _billable_prompt += prompt
+        _billable_completion += completion
     m = (model or "").strip()
     if m and m not in _models:
         _models.append(m)
+
+
+def record_openrouter_usage(data: dict, model: str = "") -> None:
+    """Add usage.prompt_tokens / usage.completion_tokens from an OpenRouter JSON body."""
+    record_llm_usage(data, model=model, backend="openrouter")
 
 
 def _merge_models(existing: str, incoming: str) -> str:
@@ -181,8 +253,13 @@ def upsert_token_row(
     prompt_delta: int,
     completion_delta: int,
     model: str = "",
+    usd_delta: float | None = None,
 ) -> dict[str, str]:
-    """Add tokens into the row for `date_iso` (create if missing). Recompute usd_est."""
+    """Add tokens into the row for `date_iso` (create if missing).
+
+    If `usd_delta` is None, recompute usd_est from the row's total tokens (legacy /
+    OpenRouter-only). If set, add that USD amount (0 for local Ollama).
+    """
     path = Path(path)
     rows = read_token_rows(path)
     found: dict[str, str] | None = None
@@ -210,7 +287,14 @@ def upsert_token_row(
     found["prompt_tokens"] = str(prompt)
     found["completion_tokens"] = str(completion)
     found["total_tokens"] = str(prompt + completion)
-    found["usd_est"] = f"{usd_est(prompt, completion):.6f}"
+    if usd_delta is None:
+        found["usd_est"] = f"{usd_est(prompt, completion):.6f}"
+    else:
+        try:
+            prev = float(found.get("usd_est") or 0)
+        except (TypeError, ValueError):
+            prev = 0.0
+        found["usd_est"] = f"{max(0.0, prev + float(usd_delta)):.6f}"
     found["model"] = _merge_models(found.get("model") or "", model)
     rows.sort(key=lambda r: r.get("date") or "")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +310,7 @@ def flush_usage_to_csv(
     content_day: date,
     csv_path: Path | None = None,
 ) -> dict[str, str]:
-    """Upsert the in-process OpenRouter totals into token_usage.csv (0 is still a write)."""
+    """Upsert in-process LLM totals into token_usage.csv (0 is still a write)."""
     prompt, completion, model = current_usage()
     return upsert_token_row(
         csv_path or DEFAULT_CSV_PATH,
@@ -234,4 +318,5 @@ def flush_usage_to_csv(
         prompt_delta=prompt,
         completion_delta=completion,
         model=model,
+        usd_delta=usd_est(_billable_prompt, _billable_completion),
     )

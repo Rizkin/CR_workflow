@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from token_usage import (
     IST,
+    DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PRICE_IN_PER_M,
     DEFAULT_PRICE_OUT_PER_M,
     current_usage,
     flush_usage_to_csv,
     in_ist_window,
+    ist_content_days,
     ist_content_window,
     ist_morning_log_stamp,
     ist_yesterday_window,
+    parse_usage_counts,
+    record_llm_usage,
     record_openrouter_usage,
     reset_usage,
     usd_est,
@@ -25,14 +29,32 @@ from token_usage import (
 
 
 class IstWindowTests(unittest.TestCase):
-    def test_seven_am_covers_previous_ist_calendar_day(self) -> None:
+    def test_default_lookback_is_one_day(self) -> None:
+        self.assertEqual(DEFAULT_LOOKBACK_DAYS, 1)
+
+    def test_seven_am_covers_the_previous_ist_calendar_day(self) -> None:
         when = datetime(2026, 8, 26, 7, 0, tzinfo=IST)
         start, end, content = ist_yesterday_window(when)
         self.assertEqual(content, date(2026, 8, 25))
         self.assertEqual(start, datetime(2026, 8, 25, 0, 0, tzinfo=IST))
         self.assertEqual(end, datetime(2026, 8, 26, 0, 0, tzinfo=IST))
-        self.assertEqual(start.strftime("%Y%m%d"), "20260825")
+        self.assertEqual(end - start, timedelta(days=1))
         self.assertEqual(content.isoformat(), "2026-08-25")
+
+    def test_explicit_one_day_lookback_still_available(self) -> None:
+        when = datetime(2026, 8, 26, 7, 0, tzinfo=IST)
+        start, end, content = ist_yesterday_window(when, 1)
+        self.assertEqual(content, date(2026, 8, 25))
+        self.assertEqual(start, datetime(2026, 8, 25, 0, 0, tzinfo=IST))
+        self.assertEqual(end, datetime(2026, 8, 26, 0, 0, tzinfo=IST))
+
+    def test_explicit_multi_day_lookback_still_available(self) -> None:
+        when = datetime(2026, 8, 26, 7, 0, tzinfo=IST)
+        start, end, content = ist_yesterday_window(when, 2)
+        self.assertEqual(content, date(2026, 8, 25))
+        self.assertEqual(start, datetime(2026, 8, 24, 0, 0, tzinfo=IST))
+        self.assertEqual(end, datetime(2026, 8, 26, 0, 0, tzinfo=IST))
+        self.assertEqual(end - start, timedelta(days=2))
 
     def test_just_after_midnight_ist_still_uses_yesterday(self) -> None:
         when = datetime(2026, 8, 26, 0, 1, tzinfo=IST)
@@ -45,25 +67,60 @@ class IstWindowTests(unittest.TestCase):
         _, _, content = ist_yesterday_window(when)
         self.assertEqual(content, date(2026, 8, 25))
 
-    def test_listing_bounds_inclusive_start_exclusive_end(self) -> None:
+    def test_one_day_listing_bounds_inclusive_start_exclusive_end(self) -> None:
         start, end = ist_content_window(date(2026, 8, 25))
-        self.assertEqual(in_ist_window(datetime(2026, 8, 25, 0, 0, tzinfo=IST), start, end), "in")
-        self.assertEqual(in_ist_window(datetime(2026, 8, 25, 23, 59, 59, tzinfo=IST), start, end), "in")
-        self.assertEqual(in_ist_window(datetime(2026, 8, 26, 0, 0, tzinfo=IST), start, end), "too_new")
-        self.assertEqual(in_ist_window(datetime(2026, 8, 24, 23, 59, 59, tzinfo=IST), start, end), "too_old")
+        self.assertEqual(start, datetime(2026, 8, 25, 0, 0, tzinfo=IST))
+        self.assertEqual(end, datetime(2026, 8, 26, 0, 0, tzinfo=IST))
+        cases = {
+            datetime(2026, 8, 25, 0, 0, tzinfo=IST): "in",
+            datetime(2026, 8, 25, 23, 59, 59, tzinfo=IST): "in",
+            datetime(2026, 8, 26, 0, 0, tzinfo=IST): "too_new",
+            datetime(2026, 8, 24, 23, 59, 59, tzinfo=IST): "too_old",
+            datetime(2026, 8, 24, 0, 0, tzinfo=IST): "too_old",
+        }
+        for dt, expected in cases.items():
+            with self.subTest(dt=dt):
+                self.assertEqual(in_ist_window(dt, start, end), expected)
+
+    def test_two_day_window_bounds_when_overridden(self) -> None:
+        start, end = ist_content_window(date(2026, 8, 25), 2)
+        self.assertEqual(start, datetime(2026, 8, 24, 0, 0, tzinfo=IST))
+        self.assertEqual(end, datetime(2026, 8, 26, 0, 0, tzinfo=IST))
+        self.assertEqual(in_ist_window(datetime(2026, 8, 24, 0, 0, tzinfo=IST), start, end), "in")
+        self.assertEqual(
+            in_ist_window(datetime(2026, 8, 23, 23, 59, 59, tzinfo=IST), start, end),
+            "too_old",
+        )
+
+    def test_content_days_cover_the_whole_window(self) -> None:
+        self.assertEqual(ist_content_days(date(2026, 8, 25)), [date(2026, 8, 25)])
+        self.assertEqual(ist_content_days(date(2026, 8, 25), 1), [date(2026, 8, 25)])
+        self.assertEqual(
+            ist_content_days(date(2026, 8, 25), 2),
+            [date(2026, 8, 24), date(2026, 8, 25)],
+        )
+        self.assertEqual(
+            ist_content_days(date(2026, 3, 1), 3),
+            [date(2026, 2, 27), date(2026, 2, 28), date(2026, 3, 1)],
+        )
 
     def test_utc_timestamp_compared_in_ist(self) -> None:
         start, end = ist_content_window(date(2026, 8, 25))
-        # 25 Aug 20:00 UTC = 26 Aug 01:30 IST → too new for 25 Aug content day
         utc = timezone.utc
+        # 25 Aug 20:00 UTC = 26 Aug 01:30 IST → past the end of the window
         self.assertEqual(
             in_ist_window(datetime(2026, 8, 25, 20, 0, tzinfo=utc), start, end),
             "too_new",
         )
-        # 24 Aug 20:00 UTC = 25 Aug 01:30 IST → in window
+        # 24 Aug 20:00 UTC = 25 Aug 01:30 IST → inside the 1-day window
         self.assertEqual(
             in_ist_window(datetime(2026, 8, 24, 20, 0, tzinfo=utc), start, end),
             "in",
+        )
+        # 24 Aug 18:00 UTC = 24 Aug 23:30 IST → just before the window opens
+        self.assertEqual(
+            in_ist_window(datetime(2026, 8, 24, 18, 0, tzinfo=utc), start, end),
+            "too_old",
         )
 
     def test_log_stamp_is_run_morning_not_content_day(self) -> None:
@@ -148,6 +205,32 @@ class UsdAndCsvTests(unittest.TestCase):
         reset_usage()
         record_openrouter_usage({"choices": []}, model="x")
         self.assertEqual(current_usage()[0], 0)
+        reset_usage()
+
+    def test_ollama_usage_fields_and_zero_usd(self) -> None:
+        reset_usage()
+        self.assertEqual(
+            parse_usage_counts(
+                {"prompt_eval_count": 40, "eval_count": 8},
+                backend="ollama",
+            ),
+            (40, 8),
+        )
+        record_llm_usage(
+            {"prompt_eval_count": 40, "eval_count": 8},
+            model="qwen2.5:7b",
+            backend="ollama",
+        )
+        prompt, completion, model = current_usage()
+        self.assertEqual(prompt, 40)
+        self.assertEqual(completion, 8)
+        self.assertEqual(model, "qwen2.5:7b")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token_usage.csv"
+            row = flush_usage_to_csv(date(2026, 8, 25), csv_path=path)
+            self.assertEqual(row["prompt_tokens"], "40")
+            self.assertEqual(row["completion_tokens"], "8")
+            self.assertEqual(row["usd_est"], "0.000000")
         reset_usage()
 
 

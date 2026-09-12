@@ -1,0 +1,15 @@
+must_contain_numbers:
+  - "4.27"
+  - "3.91"
+  - "5.25"
+  - "4.1"
+  - "2.6"
+  - "78"
+must_not_contain:
+  - subscribe
+  - NordVPN
+  - Patreon
+expected_entities:
+  - Federal Reserve
+  - Jerome Powell
+  - BIS
