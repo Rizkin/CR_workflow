@@ -2608,9 +2608,9 @@ def telegram_not_configured_hint() -> str:
     phone = normalize_telegram_phone(TELEGRAM_RECIPIENT_PHONE) or TELEGRAM_RECIPIENT_PHONE or "(unset)"
     return (
         "Telegram is not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env. "
-        f"Intended recipient phone: {phone}. "
-        "Bots cannot send by phone number — from that Telegram account message the bot once, "
-        "then run: python yt_summarize.py --resolve-telegram-chat"
+        f"Intended recipient: {phone}. "
+        "Bots cannot dial a phone number. Ask that person (you do not need their phone) to open "
+        "the bot once and send any message, then run: python yt_summarize.py --resolve-telegram-chat"
     )
 
 
@@ -2667,19 +2667,24 @@ def list_telegram_chats_from_updates() -> list[dict[str, str]]:
 
 
 def resolve_telegram_chat(*, print_env_line: bool = True) -> int:
-    """Print chat ids from getUpdates so TELEGRAM_CHAT_ID can be set for the recipient phone."""
+    """Print chat ids from getUpdates so TELEGRAM_CHAT_ID can be set for the recipient."""
     phone = normalize_telegram_phone(TELEGRAM_RECIPIENT_PHONE) or TELEGRAM_RECIPIENT_PHONE
     safe_print(
-        "Telegram Bot API cannot address a phone number directly.\n"
-        f"1. On Telegram, open your bot from the account for {phone or '(set TELEGRAM_RECIPIENT_PHONE)'}.\n"
-        "2. Send the bot any message (e.g. hello).\n"
-        "3. Chats below are recent senders — copy the matching chat_id into .env as TELEGRAM_CHAT_ID.\n"
+        "You do not need access to the recipient's phone.\n"
+        "Telegram bots cannot send to a phone number — the recipient (or a shared group) "
+        "must contact the bot once so a chat_id exists.\n"
+        f"\nFor DM to {phone or '(set TELEGRAM_RECIPIENT_PHONE)'}:\n"
+        "1. Send them your bot link: https://t.me/<YourBotUsername> (from @BotFather).\n"
+        "2. They open it and send any message (e.g. hello). ~10 seconds, one-time.\n"
+        "3. Re-run this command; copy their chat_id into .env as TELEGRAM_CHAT_ID.\n"
+        "\nOr use a private group: create it, add your sister + the bot, post once in the group,\n"
+        "then use the group's (usually negative) chat_id.\n"
     )
     chats = list_telegram_chats_from_updates()
     if not chats:
         safe_print(
-            "No chats found yet. Message the bot from that phone's Telegram account, "
-            "then re-run --resolve-telegram-chat."
+            "No chats found yet. After they message the bot (or you post in the shared group), "
+            "re-run --resolve-telegram-chat."
         )
         return 1
     for c in chats:
@@ -2688,7 +2693,9 @@ def resolve_telegram_chat(*, print_env_line: bool = True) -> int:
     if print_env_line and len(chats) == 1:
         safe_print(f"\nSuggested .env line:\nTELEGRAM_CHAT_ID={chats[0]['chat_id']}")
     elif print_env_line:
-        safe_print("\nPick the chat for your recipient phone and set TELEGRAM_CHAT_ID=<that id> in .env")
+        safe_print(
+            "\nPick her private chat (or the shared group) and set TELEGRAM_CHAT_ID=<that id> in .env"
+        )
     return 0
 
 

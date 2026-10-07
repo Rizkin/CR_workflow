@@ -29,17 +29,17 @@ Copy `env.example` to `.env` and fill values. Never commit `.env`.
 
 Single-video delivery is plain text via Bot API `sendMessage` (no Markdown parse mode). Messages longer than ~4096 characters are split automatically. The scheduled daily job sends the **analyst brief** `.docx` via Telegram `sendDocument` to the chat bound for `TELEGRAM_RECIPIENT_PHONE` (default `+61452402793`). The digest `.docx` / `.md` stay local and are not sent. `--no-telegram` writes files and prints to the terminal, and never calls Telegram.
 
-1. In Telegram, open **@BotFather** → `/newbot` → follow the prompts. Copy the bot token.
-2. Paste it into `.env` as `TELEGRAM_BOT_TOKEN=...` and keep `TELEGRAM_RECIPIENT_PHONE=+61452402793`.
-3. On that phone’s Telegram app, open **your bot** and send any message (e.g. `hello`). Bots cannot message you first.
-4. Resolve the chat id:
+1. In Telegram, open **@BotFather** → `/newbot` → follow the prompts. Copy the bot token and note the bot username.
+2. Paste the token into `.env` as `TELEGRAM_BOT_TOKEN=...` and keep `TELEGRAM_RECIPIENT_PHONE=+61452402793` as a label (not the API target).
+3. **You do not need her phone.** Text her `https://t.me/<YourBotUsername>`. She opens it once and sends any message (e.g. `hello`). One-time, ~10 seconds. Bots cannot cold-message a phone number.
+4. On your PC, resolve the chat id:
 
 ```powershell
 python yt_summarize.py --resolve-telegram-chat
 ```
 
-5. Copy the printed `chat_id` into `.env` as `TELEGRAM_CHAT_ID=...`.
-6. **Group instead of DM:** add the bot to the group, send a message in the group, then re-run `--resolve-telegram-chat`. Group ids are usually **negative** (e.g. `-100123...`).
+5. Copy **her** printed `chat_id` into `.env` as `TELEGRAM_CHAT_ID=...`.
+6. **Alternative — shared group:** create a private Telegram group, add your sister and the bot, post once, re-run `--resolve-telegram-chat`, use the group’s (usually negative) chat_id. She never has to DM the bot.
 7. After saving `.env`, the daily job sends **only** `summaries/analyst-brief-YYYY-MM-DD.docx` via Telegram. Digest files stay local.
 
 To confirm the bot works without summarizing YouTube, send one test via PowerShell after both values are set (do not paste the token into chat logs):
