@@ -27,18 +27,22 @@ Copy `env.example` to `.env` and fill values. Never commit `.env`.
 
 ## Telegram setup (Windows)
 
+Delivery is **Telegram only** (there is no WhatsApp path in this repo). The intended recipient is the Telegram account for **`TELEGRAM_RECIPIENT_PHONE`** (default `+61452402793`). Telegram bots cannot address a phone number directly — they need a numeric `TELEGRAM_CHAT_ID` after that account messages the bot once.
+
 Single-video delivery is plain text via Bot API `sendMessage` (no Markdown parse mode). Messages longer than ~4096 characters are split automatically. The scheduled daily job sends the **analyst brief** `.md` via `sendDocument` (caption like `Analyst brief YYYY-MM-DD`). The digest `.docx` / `.md` stay local and are not sent. `--no-telegram` writes files and prints to the terminal, and never calls Telegram.
 
 1. In Telegram, open **@BotFather** → `/newbot` → follow the prompts. Copy the bot token.
 2. Paste it into `.env` as `TELEGRAM_BOT_TOKEN=...` (same folder as `yt_summarize.py`; start from `env.example` if needed).
-3. Open a chat with **your new bot** and send it any message (e.g. `hello`). Bots cannot message you first.
-4. In a browser, open (replace `<TOKEN>` with that same token, no extra spaces):
+3. On the phone `+61452402793`, open Telegram → open **your new bot** → send any message (e.g. `hello`). Bots cannot message you first.
+4. Resolve the chat id:
 
-   `https://api.telegram.org/bot<TOKEN>/getUpdates`
+```powershell
+python yt_summarize.py --resolve-telegram-chat
+```
 
-5. In the JSON, find `"chat":{"id": 123456789}` and copy that number into `.env` as `TELEGRAM_CHAT_ID=...`.
-6. **Group instead of DM:** add the bot to the group, send a message in the group, then use `getUpdates` again. Group ids are usually **negative** (e.g. `-100123...`). For some groups you must promote the bot so it can read messages.
-7. After saving `.env`, a later `--channels` run (without `--no-telegram`) sends **today’s digest `.docx`** when at least one video was newly summarized. Already-saved `.md` files are skipped, so a re-run with nothing new sends **no digest**. Rebuild from disk anytime with `--digest`. A single-video run still sends that one summary as text.
+5. Copy the printed `chat_id` into `.env` as `TELEGRAM_CHAT_ID=...`. Keep `TELEGRAM_RECIPIENT_PHONE=+61452402793` as the human label (optional; not used as the API target).
+6. **Group instead of DM:** add the bot to the group, send a message in the group, then re-run `--resolve-telegram-chat`. Group ids are usually **negative** (e.g. `-100123...`). For some groups you must promote the bot so it can read messages.
+7. After saving `.env`, the daily job sends **only** `summaries/analyst-brief-YYYY-MM-DD.md`. Digest `.docx` / `.md` stay local. A single-video run still sends that one summary as text.
 
 To confirm the bot works without summarizing YouTube, send one test via PowerShell after both values are set (do not paste the token into chat logs):
 

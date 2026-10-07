@@ -160,10 +160,9 @@ def send_or_fail(path: Path, caption: str) -> None:
     if yts.send_telegram_document(path, caption):
         log(f"Sent Telegram document: {path.name}")
         return
-    if not (yts.TELEGRAM_BOT_TOKEN and yts.TELEGRAM_CHAT_ID):
+    if not yts.telegram_delivery_configured():
         raise yts.SummarizerError(
-            "Telegram is not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID); "
-            "analyst-brief file send skipped"
+            yts.telegram_not_configured_hint() + "; analyst-brief file send skipped"
         )
     raise yts.SummarizerError(f"Telegram sendDocument failed for {path.name}")
 

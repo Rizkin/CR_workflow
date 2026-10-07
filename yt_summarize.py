@@ -108,6 +108,9 @@ OPENROUTER_TRANSCRIBE_MODEL = os.getenv(
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+# Intended human recipient (documentation + resolve helper). Bot API cannot
+# address by phone — TELEGRAM_CHAT_ID is what sendMessage/sendDocument use.
+TELEGRAM_RECIPIENT_PHONE = os.getenv("TELEGRAM_RECIPIENT_PHONE", "+61452402793").strip()
 
 # Words per chunk before switching from single-pass to map-reduce summarization.
 # Cloud models keep the older 14k-word cutoff. Local qwen3.5:2b chunks earlier
@@ -2446,9 +2449,112 @@ def split_for_telegram(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
     return chunks
 
 
+def normalize_telegram_phone(phone: str) -> str:
+    """Normalize to +E.164 digits (keep leading +). Empty input → empty string."""
+    raw = (phone or "").strip()
+    if not raw:
+        return ""
+    digits = re.sub(r"\D+", "", raw)
+    if not digits:
+        return ""
+    return "+" + digits
+
+
+def telegram_delivery_configured() -> bool:
+    return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
+
+
+def telegram_not_configured_hint() -> str:
+    phone = normalize_telegram_phone(TELEGRAM_RECIPIENT_PHONE) or TELEGRAM_RECIPIENT_PHONE or "(unset)"
+    return (
+        "Telegram is not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env. "
+        f"Intended recipient phone: {phone}. "
+        "Bots cannot send by phone number — from that Telegram account message the bot once, "
+        "then run: python yt_summarize.py --resolve-telegram-chat"
+    )
+
+
+def list_telegram_chats_from_updates() -> list[dict[str, str]]:
+    """Return recent private chats that messaged the bot (from getUpdates)."""
+    if not TELEGRAM_BOT_TOKEN:
+        raise SummarizerError("TELEGRAM_BOT_TOKEN is not set")
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    try:
+        r = requests.get(url, timeout=30)
+    except requests.RequestException as e:
+        raise SummarizerError(f"Telegram getUpdates failed: {type(e).__name__}") from e
+    if not r.ok:
+        raise SummarizerError(f"Telegram getUpdates failed ({r.status_code}): {r.text[:200]}")
+    try:
+        payload = r.json()
+    except ValueError as e:
+        raise SummarizerError("Telegram getUpdates returned non-JSON") from e
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        raise SummarizerError(f"Telegram getUpdates failed: {r.text[:200]}")
+    seen: dict[str, dict[str, str]] = {}
+    for upd in payload.get("result") or []:
+        if not isinstance(upd, dict):
+            continue
+        msg = upd.get("message") or upd.get("edited_message") or {}
+        if not isinstance(msg, dict):
+            continue
+        chat = msg.get("chat") or {}
+        if not isinstance(chat, dict):
+            continue
+        if chat.get("type") not in {"private", "group", "supergroup", "channel"}:
+            continue
+        chat_id = chat.get("id")
+        if chat_id is None:
+            continue
+        key = str(chat_id)
+        user = msg.get("from") or {}
+        username = ""
+        if isinstance(user, dict):
+            username = str(user.get("username") or "").strip()
+        name_parts = [
+            str(chat.get("first_name") or "").strip(),
+            str(chat.get("last_name") or "").strip(),
+            str(chat.get("title") or "").strip(),
+        ]
+        display = " ".join(p for p in name_parts if p).strip() or username or key
+        seen[key] = {
+            "chat_id": key,
+            "type": str(chat.get("type") or ""),
+            "name": display,
+            "username": username,
+        }
+    return list(seen.values())
+
+
+def resolve_telegram_chat(*, print_env_line: bool = True) -> int:
+    """Print chat ids from getUpdates so TELEGRAM_CHAT_ID can be set for the recipient phone."""
+    phone = normalize_telegram_phone(TELEGRAM_RECIPIENT_PHONE) or TELEGRAM_RECIPIENT_PHONE
+    safe_print(
+        "Telegram Bot API cannot address a phone number directly.\n"
+        f"1. On Telegram, open your bot from the account for {phone or '(set TELEGRAM_RECIPIENT_PHONE)'}.\n"
+        "2. Send the bot any message (e.g. hello).\n"
+        "3. Chats below are recent senders — copy the matching chat_id into .env as TELEGRAM_CHAT_ID.\n"
+    )
+    chats = list_telegram_chats_from_updates()
+    if not chats:
+        safe_print(
+            "No chats found yet. Message the bot from that phone's Telegram account, "
+            "then re-run --resolve-telegram-chat."
+        )
+        return 1
+    for c in chats:
+        uname = f" @{c['username']}" if c.get("username") else ""
+        safe_print(f"  chat_id={c['chat_id']}  type={c['type']}  name={c['name']}{uname}")
+    if print_env_line and len(chats) == 1:
+        safe_print(f"\nSuggested .env line:\nTELEGRAM_CHAT_ID={chats[0]['chat_id']}")
+    elif print_env_line:
+        safe_print("\nPick the chat for your recipient phone and set TELEGRAM_CHAT_ID=<that id> in .env")
+    return 0
+
+
 def send_telegram(text: str) -> bool:
     """Send to Telegram as plain text (no parse_mode, so odd characters can't break it)."""
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+    if not telegram_delivery_configured():
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     for chunk in split_for_telegram(text):
@@ -2475,7 +2581,7 @@ def _document_mime(path: Path) -> str:
 
 def send_telegram_document(path: Path, caption: str) -> bool:
     """Send a file via Bot API sendDocument. Caption is truncated to 1024 chars."""
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+    if not telegram_delivery_configured():
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     cap = (caption or "")[:TELEGRAM_CAPTION_LIMIT]
@@ -3410,6 +3516,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"LLM model id (default: {DEFAULT_MODEL})")
     p.add_argument("--lang", default="en", help="Preferred caption language code (default: en)")
     p.add_argument("--no-telegram", action="store_true", help="Print to terminal instead of Telegram")
+    p.add_argument(
+        "--resolve-telegram-chat",
+        action="store_true",
+        help=(
+            "List recent Telegram chat ids that messaged the bot (for TELEGRAM_CHAT_ID). "
+            "Use after the recipient phone's Telegram account messages the bot once."
+        ),
+    )
     p.add_argument("--save-dir", default="summaries", help="Root folder for per-channel .md copies (default: ./summaries)")
     p.add_argument("--whisper-model", default=None, help="Override Groq or local Whisper model id")
     p.add_argument("--keep-audio", action="store_true", help="Keep the downloaded audio (debug)")
@@ -3476,6 +3590,10 @@ def parse_args() -> argparse.Namespace:
             parse_iso_date(args.date)
         except ValueError:
             p.error("--date must be YYYY-MM-DD")
+    if args.resolve_telegram_chat:
+        if args.url or args.channels or args.digest or args.digest_docx is not None:
+            p.error("--resolve-telegram-chat does not take a URL, --channels, or --digest")
+        return args
     if args.digest and args.digest_docx is not None:
         p.error("Use either --digest or --digest-docx, not both")
     if args.digest_docx is not None:
@@ -3489,7 +3607,10 @@ def parse_args() -> argparse.Namespace:
     if bool(args.url) == bool(args.channels):
         if args.url and args.channels:
             p.error("Give either a positional URL or --channels FILE, not both")
-        p.error("Provide a video/channel URL, --channels FILE, --digest, or --digest-docx")
+        p.error(
+            "Provide a video/channel URL, --channels FILE, --digest, --digest-docx, "
+            "or --resolve-telegram-chat"
+        )
     return args
 
 
@@ -3627,7 +3748,7 @@ def save_summary_from_transcript(
     elif send_telegram(output):
         log("Sent to Telegram.")
     else:
-        log("Telegram not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID). Printing instead:")
+        log(telegram_not_configured_hint() + " Printing instead:")
         safe_print("\n" + output)
     return saved
 
@@ -3974,6 +4095,8 @@ def run_single_video(args: argparse.Namespace) -> int:
 def main() -> int:
     _configure_stdio()
     args = parse_args()
+    if args.resolve_telegram_chat:
+        return resolve_telegram_chat()
     if args.whisper_model:
         global GROQ_WHISPER_MODEL
         GROQ_WHISPER_MODEL = args.whisper_model.strip()

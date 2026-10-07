@@ -108,10 +108,11 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 - `OPENROUTER_API_KEY` — only if Ollama is down or `LLM_BACKEND=openrouter`
 - `OPENROUTER_MODEL` (optional; default `anthropic/claude-haiku-4.5`)
 
-**Telegram (delivery + failure ping)**
+**Telegram only (delivery + failure ping) — no WhatsApp**
 
 - `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
+- `TELEGRAM_CHAT_ID` (numeric; resolve with `python yt_summarize.py --resolve-telegram-chat`)
+- `TELEGRAM_RECIPIENT_PHONE` (default `+61452402793` — intended human; not used as chat_id)
 
 **Whisper fallback (last resort)**
 

@@ -15,6 +15,17 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 <!-- entries -->
 
+## 2026-10-07 — pin Telegram delivery to +61452402793 (no WhatsApp)
+
+- **Date:** 2026-10-07
+- **Pipeline:** daily_run / yt_summarize
+- **Symptom:** User asked to remove a WhatsApp send layer and deliver to Telegram phone +61452402793.
+- **Impact:** n/a for runtime until chat_id is set.
+- **Root cause:** This repo never had a WhatsApp integration — delivery was already Telegram Bot API (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`). Bot API cannot send by phone number.
+- **Fix:** Document Telegram-only delivery; add `TELEGRAM_RECIPIENT_PHONE=+61452402793` and `python yt_summarize.py --resolve-telegram-chat` to bind that account’s chat_id. If a WhatsApp script exists only on the local Windows machine outside git, delete it there.
+- **Files touched:** `yt_summarize.py`, `daily_run.py`, `analyst_brief.py`, `env.example`, `README.md`, `docs/OPERATIONS.md`, `error_log.py`, `test_telegram_resolve.py`
+- **Status:** fixed
+
 ## 2026-10-07 — summarizer invents Jerome Powell / stale Fed narrative
 
 - **Date:** 2026-10-07

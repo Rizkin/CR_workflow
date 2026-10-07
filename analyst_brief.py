@@ -119,10 +119,9 @@ def main(argv: list[str] | None = None) -> int:
             if send_telegram_document(out, caption):
                 log(f"Sent Telegram document: {out.name}")
             else:
-                log(
-                    "Telegram not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID); "
-                    "brief written, send skipped."
-                )
+                from yt_summarize import telegram_not_configured_hint
+
+                log(telegram_not_configured_hint() + "; brief written, send skipped.")
         except TelegramError as e:
             log(str(e))
             record_job_failure(
