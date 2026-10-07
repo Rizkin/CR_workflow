@@ -121,6 +121,21 @@ class SummarizeMapReduceTests(unittest.TestCase):
             self.assertEqual(call[0][0], yts.CHUNK_SYSTEM)
 
 
+class FinalSystemPromptTests(unittest.TestCase):
+    def test_example_does_not_seed_stale_fed_names(self) -> None:
+        # qwen3.5:2b copies few-shot people/claims into unrelated videos.
+        prompt = yts.FINAL_SYSTEM
+        for banned in (
+            "Jerome Powell",
+            "Federal Reserve",
+            "2024 BIS",
+            "services inflation",
+            "term premium",
+        ):
+            self.assertNotIn(banned, prompt)
+        self.assertIn("format only", prompt.lower())
+
+
 class BulletTargetTests(unittest.TestCase):
     def test_scales_with_spoken_minutes(self) -> None:
         self.assertEqual(yts.bullet_target(130 * 5), 4)

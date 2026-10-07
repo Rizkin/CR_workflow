@@ -15,6 +15,17 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 <!-- entries -->
 
+## 2026-10-07 — summarizer invents Jerome Powell / stale Fed narrative
+
+- **Date:** 2026-10-07
+- **Pipeline:** yt_summarize
+- **Symptom:** Summaries name Jerome Powell / Fed hold-through-Q3 / 2024 BIS-style claims even when the video does not.
+- **Impact:** Analyst brief and Telegram note carry invented or year-old macro framing.
+- **Root cause:** `FINAL_SYSTEM` few-shot EXAMPLE hard-coded `Entities: Federal Reserve, BIS, Jerome Powell` and 2024-era rates language. Small local models (qwen3.5:2b) copy few-shot people and claims into the answer. Entity provenance drops names absent from the transcript, but TL;DR/bullets still leak. Eval fixtures under `eval/fixtures/` also mention Powell **on purpose** for tests; they are not used at runtime.
+- **Fix:** Replace the EXAMPLE with a shipping-domain format sample and label it format-only (never copy names/numbers/claims). Keep `summaries/` and `token_usage.csv` out of git.
+- **Files touched:** `yt_summarize.py`, `.gitignore`, `test_summarize_chunks.py`, `docs/ERROR_LOG.md`
+- **Status:** fixed
+
 ## 2026-09-12 14:22:17 IST — daily_run exception (open stub)
 
 - **Date:** 2026-09-12 14:22:17 IST
