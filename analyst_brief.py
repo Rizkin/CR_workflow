@@ -13,13 +13,12 @@ Usage:
 
 Output (default): summaries/analyst-brief-YYYY-MM-DD.docx next to the digest
 (debug .md is also written). Re-running the same input writes the same path
-(content may vary slightly). Telegram/WhatsApp send the .docx only.
+(content may vary slightly). Telegram sends the .docx only.
 
 Does not fetch YouTube, does not invent market levels.
 Uses Ollama qwen3.5:2b by default (LLM_BACKEND=ollama). OpenRouter is optional
 fallback if Ollama is down or LLM_BACKEND=openrouter.
 Pass --telegram to sendDocument the brief on Telegram (never the digest).
-If Blueticks env is set, the same file is also sent on WhatsApp.
 """
 
 from __future__ import annotations
@@ -75,7 +74,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--telegram",
         action="store_true",
-        help="Send this brief .docx via Telegram sendDocument (and WhatsApp/Blueticks if configured).",
+        help="Send this brief .docx via Telegram sendDocument.",
     )
     return p.parse_args(argv)
 
@@ -113,18 +112,14 @@ def main(argv: list[str] | None = None) -> int:
     log(f"Sources: {', '.join(meta['sources'])}")
     if args.telegram:
         from yt_summarize import SummarizerError as TelegramError
-        from yt_summarize import send_telegram_document
+        from yt_summarize import send_telegram_document, telegram_not_configured_hint
 
         caption = f"Analyst brief {meta['date_iso']}"
-        tg_failed = False
         try:
             if send_telegram_document(out, caption):
                 log(f"Sent Telegram document: {out.name}")
             else:
-                log(
-                    "Telegram not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID); "
-                    "brief written, send skipped."
-                )
+                log(telegram_not_configured_hint() + "; brief written, send skipped.")
         except TelegramError as e:
             log(str(e))
             record_job_failure(
@@ -132,36 +127,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"Telegram sendDocument failed: {e}",
                 traceback_text=traceback.format_exc(),
             )
-            tg_failed = True
-        try:
-            import whatsapp_send as wa
-
-            wa.apply_dotenv_recipient_vars()
-            dest = wa.masked_to()
-            status = wa.send_brief_document(out, caption)
-            if status == wa.SENT:
-                log(f"Sent WhatsApp document: {out.name} to={dest}")
-            elif status == wa.SENT_TEXT:
-                log(f"Sent WhatsApp text fallback for {out.name} to={dest}")
-            elif status == wa.SKIPPED:
-                if wa.missing_recipient():
-                    log(
-                        "WhatsApp skipped; BLUETICKS_TO is missing "
-                        "(set E.164 like +6145xxxxxxxx); brief written, send skipped."
-                    )
-                else:
-                    log(
-                        "WhatsApp is not configured (set BLUETICKS_API_KEY and "
-                        "BLUETICKS_TO); brief written, send skipped."
-                    )
-            else:
-                log(
-                    f"WhatsApp send failed for {out.name} to={dest}; "
-                    "brief remains on disk."
-                )
-        except Exception as e:
-            log(f"WhatsApp send failed: {type(e).__name__}")
-        if tg_failed:
             return 1
     return 0
 

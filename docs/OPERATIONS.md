@@ -14,10 +14,10 @@ copy env.example .env   # once; then fill key values in .env (never commit it)
 
 | Command | What it does |
 | --- | --- |
-| `.\.venv\Scripts\python.exe daily_run.py --dry-run` | Print the 1-day IST window and output paths; no YouTube, Ollama, OpenRouter, Telegram, WhatsApp, or CSV write |
+| `.\.venv\Scripts\python.exe daily_run.py --dry-run` | Print the 1-day IST window and output paths; no YouTube, Ollama, OpenRouter, Telegram, or CSV write |
 | `.\.venv\Scripts\python.exe daily_run.py --once` | Full job now (does not change the Scheduled Task time) |
 | `.\.venv\Scripts\python.exe daily_run.py --date 2026-08-25` | Same stack for a specific IST content day |
-| `.\.venv\Scripts\python.exe daily_run.py --once --no-telegram` | Write files; skip brief send (Telegram and WhatsApp) and failure pings |
+| `.\.venv\Scripts\python.exe daily_run.py --once --no-telegram` | Write files; skip brief send and failure pings |
 | `.\.venv\Scripts\python.exe yt_summarize.py VIDEO_ID --no-telegram` | One video, print locally |
 | `.\.venv\Scripts\python.exe yt_summarize.py --channels channels.txt --no-telegram` | Channel + playlist pass (1-day lookback); digest local if anything new |
 | `.\.venv\Scripts\python.exe test_playlists.py` | Playlist detection/listing/foldering + dedupe unit tests (mocked yt-dlp) |
@@ -28,7 +28,6 @@ copy env.example .env   # once; then fill key values in .env (never commit it)
 | `.\.venv\Scripts\python.exe test_token_usage.py` | IST window + CSV unit tests |
 | `.\.venv\Scripts\python.exe test_captions.py` | Caption 429 vs missing-track classification; Whisper provider order |
 | `.\.venv\Scripts\python.exe test_error_log.py` | Redaction + stub/recovered unit tests |
-| `.\.venv\Scripts\python.exe test_whatsapp_send.py` | Blueticks WhatsApp document/text send (mocked HTTP, no live send) |
 | `.\.venv\Scripts\python.exe test_llm_client.py` | Mocked Ollama chat, JSON format, preflight without fallback key |
 | `.\.venv\Scripts\python.exe test_ytdlp_cookies.py` | yt-dlp `--cookies` / `--cookies-from-browser` env wiring (no network) |
 
@@ -119,39 +118,9 @@ Add a handle by appending a line to `tweets.txt`. Do not put the API key in git 
 
 ## Failure ping
 
-If the Python job **exits non-zero** (API error, crash, Telegram `sendDocument` of the brief fails), send a **short text** ping that it failed. The ping includes the content day, a redacted detail snippet, and the `logs/daily_*.log` name. It never includes API keys, bot tokens, chat ids, or Blueticks keys.
+If the Python job **exits non-zero** (API error, crash, Telegram `sendDocument` of the brief fails), send a **short text** ping that it failed. The ping includes the content day, a redacted detail snippet, and the `logs/daily_*.log` name. It never includes API keys, bot tokens, or chat ids.
 
-Telegram is the primary ping. If Blueticks env is set (`BLUETICKS_API_KEY` and `BLUETICKS_TO`), the same short text is also sent as a WhatsApp message (best-effort; a WhatsApp ping failure does not change the exit code).
-
-`--no-telegram` skips both the brief file send (Telegram and WhatsApp) and failure pings.
-
-A **WhatsApp-only** failure sending the brief file is logged (`logs/errors.log` + the daily log) and the job **continues** (YouTube / X / Telegram success is kept).
-
-## WhatsApp (Blueticks, analyst brief)
-
-The daily job sends the same `summaries/analyst-brief-YYYY-MM-DD.docx` that Telegram already `sendDocument`s. Implementation is the **Blueticks REST API** (`whatsapp_send.py`): `POST https://api.blueticks.co/v1/scheduled-messages/{chatId}` with the brief as a document (`mediaBase64`). `mediaUrl` is not used (the file is local). Transient document failures (timeout, 5xx, connection errors, Blueticks `success: false` / no WhatsApp engine) retry **3 times** with a **10-minute** gap (4 attempts total; first success stops remaining retries). Wait is `WHATSAPP_RETRY_DELAY_SEC` (default 600). **4xx** is not retried: the job falls back to a **text** message truncated to ~3500 characters, plus a note that the full file is on disk. Telegram is unchanged (single send). No whatsapp-web.js scrape.
-
-**Env** (empty placeholders in `env.example`; real values only in `.env`, never commit):
-
-- `BLUETICKS_API_KEY` — Bearer key from the Blueticks dashboard
-- `BLUETICKS_TO` — live default Australia E.164 `+61452402793` (in `.env` only)
-- `BLUETICKS_TO_OVERRIDE` / `BLUETICKS_TO_OVERRIDE_DATE` — optional one-day IST-date pin; both must be set or they are ignored. Leave empty so every morning uses `BLUETICKS_TO`.
-- `WHATSAPP_RETRY_DELAY_SEC` — seconds between document retries (default 600)
-
-Missing key **or empty `BLUETICKS_TO`**: **skip send, log, do not fail the job**. The job does not guess a number. Keys present but API errors: log, do not fail the job. YouTube / X / Telegram success is kept.
-
-Set `BLUETICKS_TO=+61452402793` in `.env` before expecting a live send. Logs print `to=...2793` (last 4 only).
-
-### Browser extension + WhatsApp Web (honest limit)
-
-Blueticks sends through **your personal WhatsApp**, not a Meta Cloud API business number. For many accounts that means:
-
-1. The **Blueticks browser extension** installed and connected
-2. An **active WhatsApp Web session** (tab open; browser/machine awake)
-
-The 7:00 a.m. Scheduled Task can therefore skip or fail WhatsApp if the laptop is asleep or WhatsApp Web is closed. Telegram still sends. A Blueticks Pro **offline Gateway** (if you subscribe to it) can send without the browser; this repo does not configure that.
-
-Never put `BLUETICKS_API_KEY` in git, logs, or chat. `error_log` redacts it (and `BLUETICKS_TO`). Rotate the key if it was ever pasted into chat.
+`--no-telegram` skips both the brief file send and the failure ping.
 
 ## `token_usage.csv`
 
@@ -162,7 +131,7 @@ Path: `d:\CR_workflow\token_usage.csv`. One row per IST **content** day (the day
 | File | What |
 | --- | --- |
 | `logs/daily_YYYYMMDD.log` | Full job stdout/stderr for that **run-morning** IST date (tee from `daily_run`) |
-| `logs/errors.log` | Append-only runtime errors: uncaught exceptions, failed Telegram send of the brief, failed WhatsApp send of the brief, LLM hard failures. Secrets redacted. |
+| `logs/errors.log` | Append-only runtime errors: uncaught exceptions, failed Telegram send of the brief, LLM hard failures. Secrets redacted. |
 | `docs/ERROR_LOG.md` | Human journal (newest first). Scripts add **open stubs** on job failure; successful `daily_run` marks the latest `daily_run` open stub **recovered**. Full RCA is written when debugging. |
 
 `logs/` gitignores log contents; keep `.gitignore` itself.
@@ -185,17 +154,11 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 - `TWITTERAPI_IO_KEY` — daily job **fails** if blank. Put the value in `.env` only.
 
-**Telegram (delivery + failure ping)**
+**Telegram only (delivery + failure ping) — no WhatsApp**
 
 - `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
-
-**WhatsApp / Blueticks (same analyst brief; optional)**
-
-- `BLUETICKS_API_KEY`
-- `BLUETICKS_TO` — live default Australia E.164 `+61452402793`
-
-Missing key or empty `BLUETICKS_TO` skips that send only. See **WhatsApp (Blueticks)** above. Many accounts also need the browser extension + WhatsApp Web session.
+- `TELEGRAM_CHAT_ID` (numeric; resolve with `python yt_summarize.py --resolve-telegram-chat`)
+- `TELEGRAM_RECIPIENT_PHONE` (default `+61452402793` — intended human; not used as chat_id)
 
 **Whisper fallback (last resort)**
 

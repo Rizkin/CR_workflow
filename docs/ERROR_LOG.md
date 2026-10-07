@@ -15,6 +15,17 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 <!-- entries -->
 
+## 2026-10-07 — remove Blueticks WhatsApp; Telegram-only to +61452402793
+
+- **Date:** 2026-10-07
+- **Pipeline:** daily_run
+- **Symptom:** User wanted WhatsApp delivery removed and the brief sent to Telegram for phone +61452402793.
+- **Impact:** Morning brief no longer goes through Blueticks / WhatsApp Web.
+- **Root cause:** Product change. Prior path was `whatsapp_send.py` (Blueticks) with `BLUETICKS_TO=+61452402793`.
+- **Fix:** Delete `whatsapp_send.py` and call sites. Delivery is Telegram Bot API only. Add `TELEGRAM_RECIPIENT_PHONE=+61452402793` and `--resolve-telegram-chat` to bind that account’s `TELEGRAM_CHAT_ID`. Also replace the Fed/Powell few-shot EXAMPLE in `FINAL_SYSTEM` (small-model leak).
+- **Files touched:** `whatsapp_send.py` (removed), `daily_run.py`, `analyst_brief.py`, `yt_summarize.py`, `env.example`, docs, tests
+- **Status:** fixed
+
 ## 2026-09-24 07:01:57 IST — daily_run exception (recovered)
 
 - **Date:** 2026-09-24 07:01:57 IST

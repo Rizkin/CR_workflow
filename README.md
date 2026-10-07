@@ -19,8 +19,7 @@ notepad .env        # fill in the keys (see below)
 
 **What you need:**
 - **Ollama** running locally with `qwen3.5:2b` (`ollama serve` / the Windows app). Default `LLM_BACKEND=ollama`.
-- `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` — for delivery (see **Telegram setup** below). Leave them blank to print summaries in the terminal instead.
-- **Optional** `BLUETICKS_API_KEY` + `BLUETICKS_TO` — same analyst brief via Blueticks WhatsApp (see **[docs/OPERATIONS.md](docs/OPERATIONS.md)**). Missing key or empty `BLUETICKS_TO` skips WhatsApp; they do not fail the job.
+- `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` — deliver the analyst brief to the Telegram account for `TELEGRAM_RECIPIENT_PHONE` (default `+61452402793`). Resolve chat id with `python yt_summarize.py --resolve-telegram-chat`. Leave blank to print locally instead.
 - **Optional** `OPENROUTER_API_KEY` — fallback if Ollama is down, or set `LLM_BACKEND=openrouter`.
 - **Optional Whisper:** point `WHISPER_PYTHON` at the existing Substack faster-whisper venv (see `env.example`), or `WHISPER_CLI` with `{input}` / `{output}`. Then `GROQ_API_KEY` / OpenRouter STT only if local Whisper fails.
 
@@ -28,18 +27,20 @@ Copy `env.example` to `.env` and fill values. Never commit `.env`.
 
 ## Telegram setup (Windows)
 
-Single-video delivery is plain text via Bot API `sendMessage` (no Markdown parse mode). Messages longer than ~4096 characters are split automatically. The scheduled daily job sends the **analyst brief** `.docx` via Telegram `sendDocument` and, if Blueticks env is set, the same file as a WhatsApp document. The digest `.docx` / `.md` stay local and are not sent. `--no-telegram` writes files and prints to the terminal, and never calls Telegram or WhatsApp.
+Single-video delivery is plain text via Bot API `sendMessage` (no Markdown parse mode). Messages longer than ~4096 characters are split automatically. The scheduled daily job sends the **analyst brief** `.docx` via Telegram `sendDocument` to the chat bound for `TELEGRAM_RECIPIENT_PHONE` (default `+61452402793`). The digest `.docx` / `.md` stay local and are not sent. `--no-telegram` writes files and prints to the terminal, and never calls Telegram.
 
 1. In Telegram, open **@BotFather** → `/newbot` → follow the prompts. Copy the bot token.
-2. Paste it into `.env` as `TELEGRAM_BOT_TOKEN=...` (same folder as `yt_summarize.py`; start from `env.example` if needed).
-3. Open a chat with **your new bot** and send it any message (e.g. `hello`). Bots cannot message you first.
-4. In a browser, open (replace `<TOKEN>` with that same token, no extra spaces):
+2. Paste it into `.env` as `TELEGRAM_BOT_TOKEN=...` and keep `TELEGRAM_RECIPIENT_PHONE=+61452402793`.
+3. On that phone’s Telegram app, open **your bot** and send any message (e.g. `hello`). Bots cannot message you first.
+4. Resolve the chat id:
 
-   `https://api.telegram.org/bot<TOKEN>/getUpdates`
+```powershell
+python yt_summarize.py --resolve-telegram-chat
+```
 
-5. In the JSON, find `"chat":{"id": 123456789}` and copy that number into `.env` as `TELEGRAM_CHAT_ID=...`.
-6. **Group instead of DM:** add the bot to the group, send a message in the group, then use `getUpdates` again. Group ids are usually **negative** (e.g. `-100123...`). For some groups you must promote the bot so it can read messages.
-7. After saving `.env`, a later `--channels` run (without `--no-telegram`) sends **today’s digest `.docx`** when at least one video was newly summarized. Already-saved `.md` files are skipped, so a re-run with nothing new sends **no digest**. Rebuild from disk anytime with `--digest`. A single-video run still sends that one summary as text.
+5. Copy the printed `chat_id` into `.env` as `TELEGRAM_CHAT_ID=...`.
+6. **Group instead of DM:** add the bot to the group, send a message in the group, then re-run `--resolve-telegram-chat`. Group ids are usually **negative** (e.g. `-100123...`).
+7. After saving `.env`, the daily job sends **only** `summaries/analyst-brief-YYYY-MM-DD.docx` via Telegram. Digest files stay local.
 
 To confirm the bot works without summarizing YouTube, send one test via PowerShell after both values are set (do not paste the token into chat logs):
 
@@ -100,7 +101,7 @@ Turns a `summaries/digest_YYYYMMDD.docx` into an Obsidian morning note. Own CLI 
 .\.venv\Scripts\python.exe analyst_brief.py summaries/digest_20260825.docx
 ```
 
-Writes `summaries/analyst-brief-YYYY-MM-DD.docx` (same folder as the digest; same path on re-run; debug `.md` kept). Uses Ollama `qwen3.5:2b` by default (`OLLAMA_MODEL`). Optional: `--model`, `--date YYYY-MM-DD`, `-o PATH`, `--telegram` (sendDocument the brief `.docx` on Telegram, and WhatsApp via Blueticks if configured).
+Writes `summaries/analyst-brief-YYYY-MM-DD.docx` (same folder as the digest; same path on re-run; debug `.md` kept). Uses Ollama `qwen3.5:2b` by default (`OLLAMA_MODEL`). Optional: `--model`, `--date YYYY-MM-DD`, `-o PATH`, `--telegram` (sendDocument the brief `.docx` on Telegram).
 
 Parse is generic (H2 source sections, not a hard-coded channel list). The LLM segments and enriches items; desks, YAML, and markdown are assembled in code.
 
@@ -114,9 +115,9 @@ Windows Task Scheduler runs **`CR_workflow Daily Brief`** every day at **07:00 I
 2. **Phase 1:** captions only (no GPU). Sleeps **before** each caption fetch (default 15s). Timedtext 429 is retried per video, then yt-dlp subs. One video’s 429 does not abort the batch.
 3. **Phase 2:** all queued Whisper jobs (local faster-whisper first), then **unload Whisper** so VRAM is free.
 4. **Phase 3+:** Ollama summarize + digest + analyst brief (never overlapping Whisper GPU). Skip already-saved ids; skip >90 min.
-5. If **≥1 new video**: build `digest_YYYYMMDD.md` + `.docx` (local only), then `analyst-brief-YYYY-MM-DD.docx` and send **only the brief** (Telegram `sendDocument`; Blueticks WhatsApp document if those keys are set).
+5. If **≥1 new video**: build `digest_YYYYMMDD.md` + `.docx` (local only), then `analyst-brief-YYYY-MM-DD.docx` and send **only the brief** via Telegram `sendDocument`.
 6. If **0 new videos**: skip digest, skip analyst brief, skip the brief file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping.
-7. If the Python job **exits non-zero** (Ollama down with no fallback, crash, Telegram send of the brief fails), send a **short Telegram text** ping that it failed (no secrets). WhatsApp gets the same short ping if configured (best-effort). “No new videos” is success. A WhatsApp brief-send failure is logged and does **not** fail the job.
+7. If the Python job **exits non-zero** (Ollama down with no fallback, crash, Telegram send of the brief fails), send a **short Telegram text** ping that it failed (no secrets). “No new videos” is success.
 
 Output filenames and the CSV `date` column use the **content day** (yesterday IST — the 1-day lookback window), not the morning’s date. Logs use the **run-morning** IST date: `logs/daily_YYYYMMDD.log`.
 

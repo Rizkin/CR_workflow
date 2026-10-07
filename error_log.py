@@ -37,14 +37,8 @@ SECRET_ENV_NAMES = (
     "GROQ_API_KEY",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
+    "TELEGRAM_RECIPIENT_PHONE",
     "TWITTERAPI_IO_KEY",
-    "BLUETICKS_API_KEY",
-    "BLUETICKS_TO",
-    "BLUETICKS_TO_OVERRIDE",
-    "BLUETICKS_TO_OVERRIDE_DATE",
-    "WHATSAPP_TOKEN",
-    "WHATSAPP_TO",
-    "WHATSAPP_PHONE_NUMBER_ID",
 )
 
 _JOURNAL_HEADER = """# Error journal
@@ -52,7 +46,7 @@ _JOURNAL_HEADER = """# Error journal
 Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 **Who writes what**
-- Scripts auto-append **open stubs** on job-level failures, and append the same events (plus LLM hard failures and failed Telegram/WhatsApp sends of the analyst brief) to `logs/errors.log`. API keys, bot tokens, and chat ids are redacted.
+- Scripts auto-append **open stubs** on job-level failures, and append the same events (plus LLM hard failures and failed Telegram sends of the analyst brief) to `logs/errors.log`. API keys, bot tokens, and chat ids are redacted.
 - If a later **`daily_run` succeeds** (exit 0) while the latest `daily_run` stub is still **open stub**, scripts mark that stub **recovered**. That means the job ran to completion, not that the root cause is proven.
 - Full RCA (symptom / impact / root cause / fix) is written when we debug in chat. Past issues from this project are backfilled below as **fixed**.
 

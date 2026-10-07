@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily 7:00 a.m. IST orchestrator: summarize → digest → analyst brief → Telegram/WhatsApp → token CSV.
+"""Daily 7:00 a.m. IST orchestrator: summarize → digest → analyst brief → Telegram → token CSV.
 
 Scheduled Task: "CR_workflow Daily Brief". Run now without touching the schedule:
 
@@ -46,7 +46,6 @@ from brief_core import BriefError, default_output_path, run_pipeline, write_brie
 from llm_client import LlmError, default_model, preflight_llm, reset_backend  # noqa: E402
 import whisper_local  # noqa: E402
 from error_log import mark_recovered, record_job_failure, redact  # noqa: E402
-import whatsapp_send  # noqa: E402
 
 TASK_NAME = "CR_workflow Daily Brief"
 CHANNELS_FILE = ROOT / "channels.txt"
@@ -162,43 +161,11 @@ def send_or_fail(path: Path, caption: str) -> None:
     if yts.send_telegram_document(path, caption):
         log(f"Sent Telegram document: {path.name}")
         return
-    if not (yts.TELEGRAM_BOT_TOKEN and yts.TELEGRAM_CHAT_ID):
+    if not yts.telegram_delivery_configured():
         raise yts.SummarizerError(
-            "Telegram is not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID); "
-            "analyst-brief file send skipped"
+            yts.telegram_not_configured_hint() + "; analyst-brief file send skipped"
         )
     raise yts.SummarizerError(f"Telegram sendDocument failed for {path.name}")
-
-
-def send_whatsapp_or_skip(path: Path, caption: str) -> None:
-    """Best-effort Blueticks send. Missing keys or API errors do not fail the job."""
-    whatsapp_send.apply_dotenv_recipient_vars(ROOT / ".env")
-    dest = whatsapp_send.masked_to()
-    try:
-        status = whatsapp_send.send_brief_document(path, caption)
-    except Exception as e:
-        log(f"WhatsApp send failed: {type(e).__name__} to={dest}")
-        return
-    if status == whatsapp_send.SENT:
-        log(f"Sent WhatsApp document: {path.name} to={dest}")
-    elif status == whatsapp_send.SENT_TEXT:
-        log(f"Sent WhatsApp text fallback for {path.name} to={dest}")
-    elif status == whatsapp_send.SKIPPED:
-        if whatsapp_send.missing_recipient():
-            log(
-                "WhatsApp skipped; BLUETICKS_TO is missing "
-                "(set E.164 like +6145xxxxxxxx); analyst-brief file send skipped"
-            )
-        else:
-            log(
-                "WhatsApp is not configured (set BLUETICKS_API_KEY and BLUETICKS_TO); "
-                "analyst-brief file send skipped"
-            )
-    else:
-        log(
-            f"WhatsApp send failed for {path.name} to={dest}; "
-            "brief remains on disk; job continues"
-        )
 
 
 def run_job(content_day: date, *, no_telegram: bool) -> int:
@@ -212,7 +179,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
       3b X desk tweets (twitterapi.io + Ollama)
       3c digest (Ollama; skipped when newly_summarized < 1)
       4 analyst brief (Ollama)
-      5 Telegram + Blueticks WhatsApp + token CSV (CPU; CSV flushed in main)
+      5 Telegram + token CSV (CPU; CSV flushed in main)
     """
     reset_usage()
     reset_backend()
@@ -248,7 +215,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
 
     if newly < 1:
         log(
-            f"No new videos; skipping digest, analyst brief, and the analyst-brief Telegram/WhatsApp send "
+            f"No new videos; skipping digest, analyst brief, and the analyst-brief Telegram send "
             f"(X desk file is still written when tweets exist). "
             f"Job wall {time.perf_counter() - job_t0:.1f}s"
         )
@@ -281,17 +248,14 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
     log(f"Items: {meta.get('item_count')} | desks: {desk_bits or 'none'}")
     if not no_telegram:
         caption = f"Analyst brief {content_day.isoformat()}"
-        try:
-            send_or_fail(out, caption)
-        finally:
-            send_whatsapp_or_skip(out, caption)
+        send_or_fail(out, caption)
     log(f"Job wall {time.perf_counter() - job_t0:.1f}s")
     return rc
 
 
 def send_failure_ping(content_day: date, log_name: str, detail: str, *, enabled: bool) -> None:
     if not enabled:
-        log("Failure ping skipped (--no-telegram).")
+        log("Failure Telegram ping skipped (--no-telegram).")
         return
     text = format_failure_ping(content_day=content_day, log_name=log_name, detail=detail)
     try:
@@ -301,21 +265,6 @@ def send_failure_ping(content_day: date, log_name: str, detail: str, *, enabled:
             log("Failure ping not sent (Telegram not configured).")
     except Exception as e:
         log(f"Failure ping itself failed: {type(e).__name__}")
-    try:
-        whatsapp_send.apply_dotenv_recipient_vars(ROOT / ".env")
-        dest = whatsapp_send.masked_to()
-        status = whatsapp_send.send_text(text)
-        if status == whatsapp_send.SENT:
-            log(f"Sent failure WhatsApp ping to={dest}.")
-        elif status == whatsapp_send.SKIPPED:
-            if whatsapp_send.missing_recipient():
-                log("Failure WhatsApp ping skipped; BLUETICKS_TO is missing.")
-            else:
-                log("Failure WhatsApp ping skipped (not configured).")
-        else:
-            log(f"Failure WhatsApp ping not sent to={dest}.")
-    except Exception as e:
-        log(f"Failure WhatsApp ping itself failed: {type(e).__name__}")
 
 
 def os_timezone_name() -> str:
@@ -490,7 +439,7 @@ def print_dry_run(content_day: date, morning_ymd: str) -> None:
     log(f"Token CSV: {DEFAULT_CSV_PATH} row date={content_day.isoformat()}")
     log(f"Log file: {LOG_DIR / f'daily_{morning_ymd}.log'}")
     log(f"Task name: {TASK_NAME}")
-    log("Dry-run: no YouTube, twitterapi.io, Ollama, OpenRouter, Telegram, WhatsApp, or CSV write.")
+    log("Dry-run: no YouTube, twitterapi.io, Ollama, OpenRouter, Telegram, or CSV write.")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -511,7 +460,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print the IST window and output paths; no APIs, no Telegram/WhatsApp, no CSV write.",
+        help="Print the IST window and output paths; no APIs, no Telegram, no CSV write.",
     )
     p.add_argument(
         "--register-task",
@@ -526,7 +475,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--no-telegram",
         action="store_true",
-        help="Write digest/brief files but do not send Telegram or WhatsApp (including failure pings).",
+        help="Write digest/brief files but do not send Telegram (including failure pings).",
     )
     p.add_argument(
         "--skip-network-wait",

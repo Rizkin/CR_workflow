@@ -1396,7 +1396,7 @@ def default_output_path(digest_path: Path, date_iso: str) -> Path:
 
 
 def write_brief_artifacts(markdown: str, path: Path) -> Path:
-    """Write debug .md plus the Word file Telegram/WhatsApp send.
+    """Write debug .md plus the Word file Telegram sends.
 
     Returns the .docx path even when ``path`` was given as ``.md``.
     """

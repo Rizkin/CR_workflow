@@ -1,4 +1,4 @@
-"""Analyst brief Word output and send-path filename (no live Telegram/WhatsApp)."""
+"""Analyst brief Word output and send-path filename (no live Telegram)."""
 
 from __future__ import annotations
 
