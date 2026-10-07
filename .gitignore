@@ -1,6 +1,10 @@
 # Secrets
 .env
 
+# Local yt-dlp Netscape cookie export (session tokens — never commit)
+cookies.txt
+**/cookies.txt
+
 # Virtualenv
 .venv/
 venv/

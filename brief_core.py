@@ -2,7 +2,7 @@
 
 Input: digest_YYYYMMDD.docx (H2 source sections + exec-summary TL;DR).
 Output markdown is assembled in code from structured JSON — never from a
-free-form LLM essay.
+free-form LLM essay. The delivered file is Word (analyst-brief-YYYY-MM-DD.docx).
 """
 
 from __future__ import annotations
@@ -163,7 +163,8 @@ _BOILERPLATE = re.compile(
     r"source:\s*youtube summarizer.*|"
     # Per-video metadata lines from the summarizer prompt. If the digest LLM
     # echoes one, it must never become a brief item of its own.
-    r"\**\s*(tags|entities)\s*\**\s*:.*|"
+    r"\**\s*(tags|entities|title|url|id)\s*\**\s*:.*|"
+    r"(?:https?://)?(?:www\.)?(?:youtu\.be/|youtube\.com/)\S+|"
     r"\d+\s+channels?\b.*)$",
     re.I,
 )
@@ -171,6 +172,43 @@ _WS = re.compile(r"\s+")
 _BOLD_ONLY_LINE = re.compile(r"^\*\*(.+?)\*\*\s*$")
 _BOLD_LEADIN = re.compile(r"^\*\*(.+?)\*\*\s*:?\s*(.*)$", re.S)
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9“\"'(])")
+# Whole-line SOURCE: labels from the digest notes / a model that ignored ##.
+_SOURCE_SECTION_LINE = re.compile(
+    r"^\*{0,2}\s*SOURCE\s*:\s*\*{0,2}\s*(.+?)\s*\*{0,2}\s*$",
+    re.I,
+)
+_META_LABEL_LINE = re.compile(
+    r"^\*{0,2}\s*(TITLE|URL|ID|SOURCE)\s*\*{0,2}\s*:\s*.*$",
+    re.I,
+)
+_YT_URL = re.compile(
+    r"https?://(?:www\.)?(?:youtube\.com/\S+|youtu\.be/\S+)",
+    re.I,
+)
+_YT_URL_LINE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:youtu\.be/|youtube\.com/)\S+\s*$",
+    re.I,
+)
+_VIDEO_ID_ONLY = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_EXPLAINER_VERB = re.compile(
+    r"\b(provides|offers|presents|gives|covers|discusses|explores|"
+    r"examines|delivers|features|shares|reviews|walks\s+through|"
+    r"is\s+a\s+(?:youtube\s+)?(?:channel|show|podcast)|"
+    r"is\s+the\s+source)\b",
+    re.I,
+)
+_GENERIC_EXPLAINER = re.compile(
+    r"(?i)(?:provides|offers|presents|gives)\s+(?:a\s+)?(?:comprehensive\s+)?overview\b"
+    r"|video\s+content\s+from\b"
+    r"|this\s+(?:youtube\s+)?(?:channel|show|podcast)\b"
+)
+_CHANNEL_ABOUT = re.compile(
+    r"(?i)\b(?:"
+    r"investment strategy|portfolio performance|"
+    r"the (?:firm|company|channel|show) (?:focuses|provides|offers|covers|emphasizes|reviews)|"
+    r"video content from"
+    r")\b"
+)
 
 
 class BriefError(Exception):
@@ -322,6 +360,125 @@ class ParsedDigest:
     source_path: Path
 
 
+def source_section_name(text: str) -> str | None:
+    """If *text* is a SOURCE: label, return the source name; else None.
+
+    Accepts ``SOURCE: Foo``, ``**SOURCE:** Foo``, and ``**SOURCE: Foo**``.
+    Does not invent a name when the label is empty.
+    """
+    if not text or not str(text).strip():
+        return None
+    m = _SOURCE_SECTION_LINE.match(str(text).strip())
+    if not m:
+        return None
+    name = m.group(1).strip().strip("*").strip()
+    return name or None
+
+
+def looks_like_video_id(text: str) -> bool:
+    """True for an 11-char YouTube id (letters and digits), not an English word."""
+    t = (text or "").strip()
+    if not _VIDEO_ID_ONLY.match(t):
+        return False
+    return any(c.isdigit() for c in t) and any(c.isalpha() for c in t)
+
+
+def is_metadata_line(text: str) -> bool:
+    """TITLE:/URL:/ID:/SOURCE: headers, bare YouTube URLs, or a lone video id."""
+    t = (text or "").strip().strip("*").strip()
+    t = t.lstrip("- ").strip()
+    if not t:
+        return False
+    if _META_LABEL_LINE.match(t):
+        return True
+    if _YT_URL_LINE.match(t):
+        return True
+    return looks_like_video_id(t)
+
+
+def strip_youtube_urls(text: str) -> str:
+    cleaned = _YT_URL.sub("", text or "")
+    return _WS.sub(" ", cleaned).strip()
+
+
+def is_source_explainer(text: str, source: str = "") -> bool:
+    """True when the sentence describes the channel/show rather than a market fact."""
+    t = (text or "").strip().strip("*").strip().lstrip("- ").strip()
+    if not t:
+        return False
+    if is_metadata_line(t):
+        return True
+    if _GENERIC_EXPLAINER.search(t) or _CHANNEL_ABOUT.search(t):
+        return True
+    src = (source or "").strip()
+    if src and t.lower().rstrip(".!?:") == src.lower():
+        return True
+    if src:
+        if re.match(rf"(?i)^(?:the\s+)?{re.escape(src)}\b", t) and _EXPLAINER_VERB.search(t):
+            return True
+        if re.search(rf"(?i)\b{re.escape(src)}\s+is\s+the\s+source\b", t):
+            return True
+    return False
+
+
+def drop_explainer_sentences(text: str, source: str = "") -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    parts = _SENTENCE_SPLIT.split(raw)
+    if len(parts) <= 1:
+        return "" if is_source_explainer(raw, source) or is_metadata_line(raw) else raw
+    kept = [
+        p.strip()
+        for p in parts
+        if p.strip() and not is_source_explainer(p, source) and not is_metadata_line(p)
+    ]
+    return " ".join(kept)
+
+
+def scrub_brief_line(text: str, source: str = "") -> str:
+    """Drop metadata headers, YouTube links, and channel-explainer sentences."""
+    t = (text or "").strip().lstrip("- ").strip()
+    if not t or is_metadata_line(t):
+        return ""
+    t = strip_youtube_urls(t)
+    t = drop_explainer_sentences(t, source)
+    t = t.strip()
+    if not t or is_metadata_line(t) or is_source_explainer(t, source):
+        return ""
+    return t
+
+
+def scrub_brief_lines(lines: list[str], sources: list[str] | None = None) -> list[str]:
+    names = [s for s in (sources or []) if s and str(s).strip()]
+    out: list[str] = []
+    for line in lines:
+        cleaned = scrub_brief_line(str(line), "")
+        if not cleaned:
+            continue
+        if any(is_source_explainer(cleaned, s) for s in names):
+            continue
+        if any(cleaned.lower().rstrip(".!?") == s.lower() for s in names):
+            continue
+        out.append(cleaned)
+    return out
+
+
+def strip_metadata_from_text(text: str) -> str:
+    kept: list[str] = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            kept.append("")
+            continue
+        if is_metadata_line(s) or _BOILERPLATE.match(s):
+            continue
+        cleaned = strip_youtube_urls(line)
+        if cleaned.strip():
+            kept.append(cleaned)
+    return "\n".join(kept).strip()
+
+
 def parse_digest_docx(path: Path) -> ParsedDigest:
     """Read date, TL;DR, and every H2 source section from a digest .docx."""
     path = path.expanduser()
@@ -371,12 +528,22 @@ def parse_digest_docx(path: Path) -> ParsedDigest:
         if level == 2:
             flush()
             name = re.sub(r"^\*+|\*+$", "", (block.text or "").strip()).strip()
+            sourced = source_section_name(name)
+            if sourced:
+                name = sourced
             if not name:
                 log("Skipping empty/malformed section: (blank H2)")
                 current_name = None
                 current_parts = []
                 continue
             current_name = name
+            current_parts = []
+            continue
+
+        sourced = source_section_name(text) or source_section_name(block.text or "")
+        if sourced:
+            flush()
+            current_name = sourced
             current_parts = []
             continue
 
@@ -401,7 +568,10 @@ def parse_digest_docx(path: Path) -> ParsedDigest:
             f"Could not read a date from the document heading or filename {path.name}"
         )
     if not sections:
-        log("Warning: no H2 source sections found in digest")
+        log("Warning: no H2 / SOURCE: source sections found in digest")
+    else:
+        names = ", ".join(s.name for s in sections)
+        log(f"Source sections ({len(sections)}): {names}")
     return ParsedDigest(date_iso=date_iso, tldr=tldr.strip(), sections=sections, source_path=path)
 
 
@@ -525,24 +695,26 @@ SEGMENT_SYSTEM = """Split the digest into discrete items. One item per video. Us
 - source: the section heading, copied exactly.
 - title: the video title if present, otherwise an empty string.
 - url: the URL or ID if present, otherwise an empty string.
-- text: that section's facts, compressed. No new claims.
+- text: that section's facts, compressed. No new claims. Never copy TITLE, URL, ID, or SOURCE lines. Never describe the channel or show.
+- Never write "X provides an overview..." or any channel explainer.
 - Never merge two sources into one item. Never invent an item."""
 
 ENRICH_SYSTEM = """Turn one item into a morning-note object. Use only item.text.
 
-- headline: one sentence, no hype.
-- bullets: 2-4 facts copied or compressed from the text.
+- headline: one sentence about a market, policy, or geopolitical fact. No hype. Never a title, URL, video ID, or channel explainer such as "X provides an overview...".
+- bullets: 2-4 facts copied or compressed from the content. Do not mention the channel or source.
 - implication: one sentence, only if the speaker stated a market or policy consequence. Otherwise the single word: none. Never infer one.
 - region: only if a region is named in the text, otherwise: none
 - asset_class: only if named, or obvious from a ticker or asset in the text, otherwise: none
 - catalysts: dated events already present in the text, otherwise an empty list.
-- Copy source, title and url from the item unchanged.
+- Copy source, title and url from the item unchanged (render will drop them; they must not appear in headline or bullets).
 - Never attach a year to a date unless that year appears in the text."""
 
 SYNTH_SYSTEM = """Rank a morning BLUF from enriched items. Use only the items. Never invent a fact, number or date.
 
 bluf
 - 3 to 5 bullets, most material first, not source order.
+- Content-only ranked reads. No title, URL, video ID, channel name, or SOURCE label.
 - Written for a macro and markets reader.
 - Keep the numbers, names and dates from the items when they are the point of the read.
 - Never attach a year that does not appear in the items.
@@ -579,7 +751,11 @@ def _is_topic_heading(para: str, next_para: str | None) -> bool:
 
 def deterministic_segment(raw_text: str) -> list[str]:
     """Split on title/lead-in lines and otherwise keep one item per paragraph."""
-    paras = [p for p in _paragraphs(raw_text) if not _BOILERPLATE.match(p)]
+    paras = [
+        p
+        for p in _paragraphs(raw_text)
+        if not _BOILERPLATE.match(p) and not is_metadata_line(p)
+    ]
     if not paras:
         return []
     items: list[str] = []
@@ -641,8 +817,9 @@ def _texts_from_segment_obj(obj: dict, *, known_headings: set[str] | None = None
 
 
 def segment_section(section: DigestSection, model: str) -> list[str]:
-    det = deterministic_segment(section.raw_text)
-    n_paras = len(_paragraphs(section.raw_text))
+    raw_text = strip_metadata_from_text(section.raw_text)
+    det = deterministic_segment(raw_text)
+    n_paras = len(_paragraphs(raw_text))
     heading_items = sum(
         1
         for t in det
@@ -658,7 +835,7 @@ def segment_section(section: DigestSection, model: str) -> list[str]:
         "Do not merge distinct topics. Aim for about that many items "
         "(or one per **Lead-in:** / title line if those are present).\n\n"
         "Split the following section into discrete items. Copy each item's full text.\n\n"
-        f"{section.raw_text}"
+        f"{raw_text}"
     )
     try:
         raw = openrouter_chat(
@@ -688,8 +865,10 @@ def segment_section(section: DigestSection, model: str) -> list[str]:
 
 def fallback_item_from_text(source: str, text: str) -> dict | None:
     """Keep source claims when enrichment JSON is missing — do not invent."""
-    raw = (text or "").strip()
+    raw = strip_metadata_from_text(text or "")
     if not raw:
+        return None
+    if is_metadata_line(raw) or is_source_explainer(raw, source):
         return None
     paras = _paragraphs(raw)
     first = paras[0]
@@ -708,6 +887,8 @@ def fallback_item_from_text(source: str, text: str) -> dict | None:
     if not bullets:
         bullets = [clip_words(body, BULLET_MAX_WORDS)]
     if not headline or not bullets:
+        return None
+    if is_metadata_line(headline) or is_source_explainer(headline, source):
         return None
     return normalize_item(
         {
@@ -736,9 +917,11 @@ def _parse_enrich_rows(raw: str) -> list[dict]:
 
 
 def _enrich_one(source: str, src_text: str, model: str, *, known_headings: set[str] | None = None) -> list[dict]:
+    src_text = strip_metadata_from_text(src_text)
     user = (
         f"Source name: {source}\n"
-        "Enrich this one ITEM. Cover this item only.\n\n"
+        "Enrich this one ITEM. Cover this item only. Headline and bullets must be content facts, "
+        "not TITLE/URL/ID lines or a description of the channel.\n\n"
         f"ITEM:\n{src_text}"
     )
     raw = openrouter_chat(
@@ -791,6 +974,31 @@ def clip_words(text: str, n: int) -> str:
     if len(words) <= n:
         return " ".join(words)
     return " ".join(words[:n])
+
+
+def sanitize_item(item: dict) -> dict | None:
+    """Drop metadata headers and channel explainers; keep content-only fields."""
+    if not item:
+        return None
+    source = str(item.get("source") or "").strip()
+    headline = scrub_brief_line(str(item.get("headline") or ""), source)
+    bullets: list[str] = []
+    for b in item.get("bullets") or []:
+        t = scrub_brief_line(str(b), source)
+        if t:
+            bullets.append(clip_words(t, BULLET_MAX_WORDS))
+    if not headline:
+        if not bullets:
+            return None
+        headline = clip_words(bullets[0], HEADLINE_MAX_WORDS)
+    implication = scrub_brief_line(str(item.get("implication") or ""), source)
+    if not bullets:
+        bullets = [headline]
+    out = dict(item)
+    out["headline"] = clip_words(headline, HEADLINE_MAX_WORDS)
+    out["bullets"] = bullets[:MAX_BULLETS]
+    out["implication"] = clip_words(implication, IMPLICATION_MAX_WORDS) if implication else ""
+    return out
 
 
 def slugify(text: str, *, default: str = "none") -> str:
@@ -957,19 +1165,21 @@ def normalize_item(row: dict, *, source: str, source_text: str) -> dict | None:
                 d = str(c.get("date") or "").strip()
                 if t:
                     catalysts.append({"text": t, "date": d})
-    return {
-        "headline": headline,
-        "bullets": bullets,
-        "implication": implication,
-        "region": region,
-        "asset_class": asset_class,
-        "conviction": conviction,
-        "desk": desk,
-        "source": source,
-        "src_slug": slugify_source(source),
-        "catalysts": catalysts,
-        "source_text": source_text,
-    }
+    return sanitize_item(
+        {
+            "headline": headline,
+            "bullets": bullets,
+            "implication": implication,
+            "region": region,
+            "asset_class": asset_class,
+            "conviction": conviction,
+            "desk": desk,
+            "source": source,
+            "src_slug": slugify_source(source),
+            "catalysts": catalysts,
+            "source_text": source_text,
+        }
+    )
 
 
 def synthesize_bluf_watch(items: list[dict], tldr: str, model: str) -> tuple[list[str], list[str]]:
@@ -1014,8 +1224,12 @@ def synthesize_bluf_watch(items: list[dict], tldr: str, model: str) -> tuple[lis
         bluf = [bluf]
     if isinstance(watch, str):
         watch = [watch]
-    bluf_out = [clip_words(str(x).strip(), BLUF_MAX_WORDS) for x in bluf if str(x).strip()]
-    watch_out = [str(x).strip() for x in watch if str(x).strip()]
+    sources = [str(it.get("source") or "") for it in items]
+    bluf_out = scrub_brief_lines(
+        [clip_words(str(x).strip(), BLUF_MAX_WORDS) for x in bluf if str(x).strip()],
+        sources,
+    )
+    watch_out = scrub_brief_lines([str(x).strip() for x in watch if str(x).strip()], sources)
     if len(bluf_out) < 3:
         fb, _ = fallback_bluf_watch(items)
         for line in fb:
@@ -1043,11 +1257,13 @@ def fallback_bluf_watch(items: list[dict]) -> tuple[list[str], list[str]]:
         extra = it.get("implication") or (it["bullets"][0] if it["bullets"] else "")
         if extra and extra.lower() not in line.lower():
             line = clip_words(f"{line} — {extra}", BLUF_MAX_WORDS)
-        if line not in bluf:
+        line = scrub_brief_line(line, str(it.get("source") or ""))
+        if line and line not in bluf:
             bluf.append(line)
         if len(bluf) >= 5:
             break
-    return bluf[:5], catalysts_from_items(items)
+    sources = [str(it.get("source") or "") for it in items]
+    return scrub_brief_lines(bluf[:5], sources), catalysts_from_items(items)
 
 
 def catalysts_from_items(items: list[dict]) -> list[str]:
@@ -1109,6 +1325,13 @@ def render_brief(
     bluf: list[str],
     watch: list[str],
 ) -> str:
+    cleaned_items: list[dict] = []
+    for it in items:
+        got = sanitize_item(it)
+        if got:
+            cleaned_items.append(got)
+    items = cleaned_items
+
     desks_present: list[str] = []
     by_desk: dict[str, list[dict]] = {d: [] for d, _, _ in DESKS}
     for it in items:
@@ -1124,6 +1347,9 @@ def render_brief(
         if it["source"] not in seen_src:
             seen_src.add(it["source"])
             sources.append(it["source"])
+
+    bluf = scrub_brief_lines(bluf, sources)
+    watch = scrub_brief_lines(watch, sources)
 
     tags = ["daily-brief", *desks_present]
     parts = [
@@ -1146,12 +1372,10 @@ def render_brief(
 
     for desk_id, heading, _slug in DESKS:
         group = by_desk[desk_id]
+        if not group:
+            continue
         parts.append("")
         parts.append(f"## {heading}")
-        if not group:
-            parts.append("- No items tagged to this desk today.")
-            parts.append("")
-            continue
         group = sorted(group, key=lambda it: CONVICTION_RANK.get(it["conviction"], 9))
         for it in group:
             parts.append(render_item(it))
@@ -1168,7 +1392,23 @@ def render_brief(
 
 
 def default_output_path(digest_path: Path, date_iso: str) -> Path:
-    return digest_path.parent / f"analyst-brief-{date_iso}.md"
+    return digest_path.parent / f"analyst-brief-{date_iso}.docx"
+
+
+def write_brief_artifacts(markdown: str, path: Path) -> Path:
+    """Write debug .md plus the Word file Telegram/WhatsApp send.
+
+    Returns the .docx path even when ``path`` was given as ``.md``.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    md_path = path.with_suffix(".md")
+    md_path.write_text(markdown, encoding="utf-8")
+    docx_path = path.with_suffix(".docx")
+    from yt_summarize import write_brief_docx
+
+    write_brief_docx(markdown, docx_path)
+    return docx_path
 
 
 def desk_counts(items: list[dict]) -> dict[str, int]:
@@ -1199,8 +1439,9 @@ def run_pipeline(digest_path: Path, *, model: str, date_override: str | None = N
             model,
             known_headings={s.name for s in parsed.sections},
         )
-        log(f"  kept {len(enriched)} item(s)")
-        all_items.extend(enriched)
+        kept = [it for it in (sanitize_item(row) for row in enriched) if it]
+        log(f"  kept {len(kept)} item(s)")
+        all_items.extend(kept)
 
     if not all_items:
         raise BriefError("No items survived segmentation/enrichment.")

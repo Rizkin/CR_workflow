@@ -15,7 +15,165 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 <!-- entries -->
 
-## 2026-09-12 14:22:17 IST — daily_run exception (open stub)
+## 2026-09-24 07:01:57 IST — daily_run exception (recovered)
+
+- **Date:** 2026-09-24 07:01:57 IST
+- **Pipeline:** daily_run
+- **Symptom:** yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos: ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getadd
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-09-26 08:02:16 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 574, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 236, in run_job
+    rc, newly = yts.run_channels_file(ns, auto_digest=False)
+                ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4640, in run_channels_file
+    jobs, _totals = collect_all_channels(args)
+                    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4516, in collect_all_channels
+    jobs, stats = collect_one_channel(
+                  ~~~~~~~~~~~~~~~~~~~^
+        args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\yt_summarize.py", line 4409, in collect_one_channel
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+                          ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4387, in _list_source_videos
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+  File "D:\CR_workflow\yt_summarize.py", line 1050, in list_recent_channel_videos
+    entries = _flat_channel_entries(videos_url, CHANNEL_INSPECT_LIMIT)
+  File "D:\CR_workflow\yt_summarize.py", line 876, in _flat_channel_entries
+    raise SummarizerError(f"yt-dlp failed to list videos for {videos_url}:\n{err}")
+yt_summarize.SummarizerError: yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos:
+ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
+```
+
+## 2026-09-14 11:13:42 IST — daily_run exception (recovered)
+
+- **Date:** 2026-09-14 11:13:42 IST
+- **Pipeline:** daily_run
+- **Symptom:** yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos: ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-09-14 11:51:53 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 522, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 203, in run_job
+    rc, newly = yts.run_channels_file(ns, auto_digest=False)
+                ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4315, in run_channels_file
+    jobs, _totals = collect_all_channels(args)
+                    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4191, in collect_all_channels
+    jobs, stats = collect_one_channel(
+                  ~~~~~~~~~~~~~~~~~~~^
+        args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\yt_summarize.py", line 4084, in collect_one_channel
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+                          ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4062, in _list_source_videos
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+  File "D:\CR_workflow\yt_summarize.py", line 1038, in list_recent_channel_videos
+    entries = _flat_channel_entries(videos_url, CHANNEL_INSPECT_LIMIT)
+  File "D:\CR_workflow\yt_summarize.py", line 864, in _flat_channel_entries
+    raise SummarizerError(f"yt-dlp failed to list videos for {videos_url}:\n{err}")
+yt_summarize.SummarizerError: yt-dlp failed to list videos for https://www.youtube.com/@TheDuran/videos:
+ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info
+ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info
+```
+
+## 2026-09-14 07:00:42 IST — daily_run: YouTube bot-check on upload dates
+
+- **Date:** 2026-09-14 07:00:42 IST
+- **Pipeline:** daily_run
+- **Symptom:** yt-dlp failed to fetch upload dates:  effectively exporting YouTube cookies ERROR: [youtube] NES43_eF3sE: Sign in to confirm you�re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-co
+- **Impact:** job exited non-zero. Content day **2026-09-13** had no digest/brief. Telegram failure ping sent.
+- **Root cause:** Phase 1 listed `@TheDuran/videos` (flat playlist OK) then `_fetch_upload_meta` for the first 10 ids. YouTube bot-checked `NES43_eF3sE` and `W8mIv9BF58Y` (logged-out IP). The phrase *effectively exporting YouTube cookies* is yt-dlp's own help footer, not an export that ran. The repo had no `--cookies-from-browser` / `--cookies` wiring, so every yt-dlp call (dates, listing, subs, audio) went unauthenticated.
+- **Fix:** Pass the operator's own YouTube cookies via `.env`: `YTDLP_COOKIES_FROM_BROWSER=edge` (close Edge first; Chrome often locks the DB) or `YTDLP_COOKIES_FILE` to a local gitignored cookies.txt. Wired into `_run_yt_dlp` so listing, dates, duration, subtitles, and audio all get the flags. Optional `YTDLP_SLEEP_REQUESTS`. Update yt-dlp (`python -m yt_dlp -U`) if cookies still get bot-checked. 7:00 a.m. reads `.env` automatically; no task re-register. Operator must set the var locally — cookies are never committed.
+- **Files touched:** `yt_summarize.py`, `env.example`, `docs/OPERATIONS.md`, `docs/ERROR_LOG.md`, `test_ytdlp_cookies.py`, `.gitignore`, `requirements.txt`
+- **Status:** fixed
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 522, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 203, in run_job
+    rc, newly = yts.run_channels_file(ns, auto_digest=False)
+                ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4224, in run_channels_file
+    jobs, _totals = collect_all_channels(args)
+                    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 4100, in collect_all_channels
+    jobs, stats = collect_one_channel(
+                  ~~~~~~~~~~~~~~~~~~~^
+        args, ch, defer_telegram=True, seen_video_ids=seen_video_ids
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\yt_summarize.py", line 3993, in collect_one_channel
+    videos, channel_dir = _list_source_videos(args, channel_url, save_root)
+                          ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\CR_workflow\yt_summarize.py", line 3971, in _list_source_videos
+    videos = list_recent_channel_videos(source_url, args.days, window=window)
+  File "D:\CR_workflow\yt_summarize.py", line 950, in list_recent_channel_videos
+    return _match_videos_in_window(ids, titles, days, window, cutoff, newest_first=True)
+  File "D:\CR_workflow\yt_summarize.py", line 877, in _match_videos_in_window
+    meta = _fetch_upload_meta(batch)
+  File "D:\CR_workflow\yt_summarize.py", line 799, in _fetch_upload_meta
+    raise SummarizerError(f"yt-dlp failed to fetch upload dates:\n{err}")
+yt_summarize.SummarizerError: yt-dlp failed to fetch upload dates:
+ effectively exporting YouTube cookies
+ERROR: [youtube] NES43_eF3sE: Sign in to confirm you�re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies
+ERROR: [youtube] W8mIv9BF58Y: Sign in to confirm you�re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies
+```
+
+## 2026-09-12 15:29:22 IST — daily_run exception (recovered)
+
+- **Date:** 2026-09-12 15:29:22 IST
+- **Pipeline:** daily_run
+- **Symptom:** No items survived segmentation/enrichment.
+- **Impact:** job exited non-zero
+- **Root cause:** *(stub — not yet diagnosed)*
+- **Fix:** *(pending)*
+- **Files touched:** —
+- **Status:** recovered
+- **Recovery:** 2026-09-12 17:05:27 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
+- **Traceback summary:**
+```
+Traceback (most recent call last):
+  File "D:\CR_workflow\daily_run.py", line 522, in main
+    rc = run_job(content_day, no_telegram=args.no_telegram)
+  File "D:\CR_workflow\daily_run.py", line 238, in run_job
+    markdown, meta = run_pipeline(
+                     ~~~~~~~~~~~~^
+        docx_path, model=ns.model, date_override=content_day.isoformat()
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "D:\CR_workflow\brief_core.py", line 1206, in run_pipeline
+    raise BriefError("No items survived segmentation/enrichment.")
+brief_core.BriefError: No items survived segmentation/enrichment.
+```
+
+## 2026-09-12 14:22:17 IST — daily_run exception (recovered)
 
 - **Date:** 2026-09-12 14:22:17 IST
 - **Pipeline:** daily_run
@@ -24,7 +182,8 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 - **Root cause:** *(stub — not yet diagnosed)*
 - **Fix:** *(pending)*
 - **Files touched:** —
-- **Status:** open stub
+- **Status:** recovered
+- **Recovery:** 2026-09-13 07:29:06 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
 - **Traceback summary:**
 ```
 Traceback (most recent call last):
@@ -168,7 +327,7 @@ yt_summarize.SummarizerError: yt-dlp failed to list videos for https://www.youtu
 ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed) (caused by TransportError("HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"))
 ```
 
-## 2026-09-12 00:28:53 IST — daily_run exception (open stub)
+## 2026-09-12 00:28:53 IST — daily_run exception (recovered)
 
 - **Date:** 2026-09-12 00:28:53 IST
 - **Pipeline:** daily_run
@@ -177,7 +336,8 @@ ERROR: [youtube:tab] @TheDuran/videos: Unable to download API page: HTTPSConnect
 - **Root cause:** *(stub — not yet diagnosed)*
 - **Fix:** *(pending)*
 - **Files touched:** —
-- **Status:** open stub
+- **Status:** recovered
+- **Recovery:** 2026-09-15 09:46:15 IST `daily_run` completed successfully. This marks recovery of the job, not a proven root-cause writeup.
 - **Traceback summary:**
 ```
 Traceback (most recent call last):

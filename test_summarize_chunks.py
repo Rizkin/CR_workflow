@@ -77,6 +77,7 @@ class SummarizeMapReduceTests(unittest.TestCase):
         self.assertIn("Transcript:", user)
         self.assertIn("Title", user)
         self.assertIn("Write exactly", user)
+        self.assertIn("Write at least", user)
         self.assertEqual(model, "qwen3.5:2b")
         self.assertEqual(chat.call_args.kwargs.get("max_tokens"), yts.SUMMARY_MAX_TOKENS)
 
@@ -103,6 +104,7 @@ class SummarizeMapReduceTests(unittest.TestCase):
         reduce_user = reduce_call[0][1]
         self.assertTrue(reduce_user.startswith("Video title: Long"))
         self.assertIn("Write exactly", reduce_user)
+        self.assertIn("Write at least", reduce_user)
         self.assertIn(yts.REDUCE_USER_PREFIX.strip(), reduce_user)
         self.assertIn(f"--- Chunk 1 of {expected_chunks} ---", reduce_user)
         self.assertIn("- chunk-1", reduce_user)
@@ -123,11 +125,17 @@ class SummarizeMapReduceTests(unittest.TestCase):
 
 class BulletTargetTests(unittest.TestCase):
     def test_scales_with_spoken_minutes(self) -> None:
-        self.assertEqual(yts.bullet_target(130 * 5), 4)
-        self.assertEqual(yts.bullet_target(130 * 12), 6)
-        self.assertEqual(yts.bullet_target(130 * 30), 8)
-        self.assertEqual(yts.bullet_target(130 * 60), yts.MAX_KEY_POINTS_SINGLE)
-        self.assertEqual(yts.bullet_target(130 * 90, reduce=True), yts.MAX_KEY_POINTS_LONG)
+        self.assertEqual(yts.bullet_target(130 * 5), 6)
+        self.assertEqual(yts.bullet_target(130 * 12), 8)
+        self.assertEqual(yts.bullet_target(130 * 30), 12)
+        self.assertEqual(yts.bullet_target(130 * 60), 20)
+        self.assertGreaterEqual(yts.bullet_target(130 * 90, reduce=True), 19)
+
+    def test_summary_body_word_floor(self) -> None:
+        self.assertEqual(yts.summary_body_word_floor(12_000), 600)
+        self.assertEqual(yts.summary_body_word_floor(2_000), 125)
+        self.assertEqual(yts.summary_body_word_floor(2_500), 125)
+        self.assertEqual(yts.summary_body_word_floor(2_600), 130)
 
 
 if __name__ == "__main__":

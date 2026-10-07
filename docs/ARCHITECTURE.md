@@ -1,6 +1,6 @@
 # Architecture
 
-CR_workflow turns a small set of YouTube channels and playlists into one morning analyst note. A Windows Task Scheduler job at **7:00 a.m. India Standard Time** lists uploads from the previous **1 IST calendar day**, writes per-video markdown, builds a **local** daily digest, renders an Obsidian analyst brief, and sends **that one brief file** to Telegram.
+CR_workflow turns a small set of YouTube channels and playlists (plus a combined **X desk** tweet file) into one morning analyst note. A Windows Task Scheduler job at **7:00 a.m. India Standard Time** lists uploads from the previous **1 IST calendar day**, writes per-video markdown, pulls in-window originals and quote tweets, builds a **local** daily digest, renders an Obsidian analyst brief, and sends **that one brief file** to Telegram and WhatsApp (Blueticks).
 
 The digest is an intermediate corpus (markdown + Word). It is not delivered. The brief is the desk-regrouped note the user actually reads.
 
@@ -12,37 +12,42 @@ flowchart TD
   B --> C[Wait for network after wake]
   C --> D["Phase 1: captions (no GPU)"]
   D --> E["List videos: previous 1 IST calendar day"]
-  E --> F{Any new videos?}
-  F -->|no| G["Skip digest, brief, Telegram file<br/>exit 0 — no failure ping"]
-  F -->|yes| H["Phase 2: Whisper queue then unload"]
-  H --> I["Phase 3: Ollama summarize + digest"]
+  E --> W["Phase 2: Whisper queue then unload"]
+  W --> F["Phase 3: Ollama per-video summarize"]
+  F --> T["Phase 3b: tweet_pull → summaries/X desk/"]
+  T --> G{Any new YouTube videos?}
+  G -->|no| H["Skip digest, brief, Telegram/WhatsApp file<br/>(X desk file still written if tweets exist)<br/>exit 0 — no failure ping"]
+  G -->|yes| I["Phase 3c: Ollama digest (includes X desk)"]
   I --> J["Phase 4: brief_core segment/enrich/BLUF"]
-  J --> K["summaries/analyst-brief-YYYY-MM-DD.md"]
-  K --> L["One Telegram sendDocument"]
-  G --> M["Upsert token_usage.csv"]
+  J --> K["summaries/analyst-brief-YYYY-MM-DD.docx"]
+  K --> L["Telegram sendDocument + WhatsApp document"]
+  H --> M["Upsert token_usage.csv"]
   L --> M
   B -.-> N["On exception: logs/errors.log<br/>+ ERROR_LOG.md open stub<br/>+ short Telegram failure ping"]
 ```
 
-Empty day (zero new videos) is success: exit **0**, CSV row still written (often zeros), **no** failure ping.
+Empty YouTube day (zero new videos) is success: exit **0**, CSV row still written (often zeros), **no** failure ping. Tweets are still pulled first; an X desk file does **not** unblock digest/brief/Telegram.
 
-Job-level failure (crash, Ollama/OpenRouter hard error, Telegram send of the brief fails): exit non-zero, short Telegram text ping (no secrets), stub in `docs/ERROR_LOG.md`, line in `logs/errors.log`.
+Job-level failure (crash, Ollama/OpenRouter hard error, Telegram send of the brief fails): exit non-zero, short Telegram text ping (no secrets), stub in `docs/ERROR_LOG.md`, line in `logs/errors.log`. A failed WhatsApp send is logged and does **not** fail the job.
 
 ## Folder map
 
 | Path | Role |
 | --- | --- |
-| `daily_run.py` | Orchestrator; GPU phases; preflight; IST window; brief Telegram; CSV flush; error stubs |
+| `daily_run.py` | Orchestrator; GPU phases; preflight; IST window; brief Telegram + WhatsApp; CSV flush; error stubs |
 | `llm_client.py` | Ollama `/api/chat` + health; optional OpenRouter fallback |
 | `whisper_local.py` | Subprocess wrapper for existing faster-whisper (WHISPER_PYTHON / WHISPER_CLI) |
 | `yt_summarize.py` | Captions / Whisper / LLM summaries; channel listing; digest build (local) |
-| `analyst_brief.py` | CLI: digest `.docx` → analyst brief `.md`; optional `--telegram` |
+| `tweet_pull.py` | twitterapi.io last_tweets → one `summaries/X desk/YYYYMMDD_tweets.md` |
+| `tweets.txt` | X handles / x.com URLs (one per line) |
+| `analyst_brief.py` | CLI: digest `.docx` → analyst brief `.docx` (debug `.md` kept); optional `--telegram` |
 | `brief_core.py` | Parse digest, LLM segment/enrich, deterministic markdown render |
 | `token_usage.py` | IST helpers; Ollama + OpenRouter token accumulator; `token_usage.csv` upsert |
 | `error_log.py` | Redaction; `logs/errors.log`; ERROR_LOG stubs / recovered |
 | `channels.txt` | Channel URLs / @handles / playlist URLs (one per line) |
+| `whatsapp_send.py` | Blueticks WhatsApp: send brief `.docx` as a document (`mediaBase64`); text fallback on 4xx |
 | `env.example` | `.env` key names (copy to `.env`; never commit secrets) |
-| `summaries/` | Per-video `.md`, `digest_YYYYMMDD.md`/`.docx`, `analyst-brief-YYYY-MM-DD.md` |
+| `summaries/` | Per-video `.md`, `X desk/YYYYMMDD_tweets.md`, `digest_YYYYMMDD.md`/`.docx`, `analyst-brief-YYYY-MM-DD.docx` |
 | `logs/daily_YYYYMMDD.log` | Full job stdout (run-morning IST date) |
 | `logs/errors.log` | Append-only exceptions (tokens redacted) |
 | `docs/` | This file, `OPERATIONS.md`, `ERROR_LOG.md` |
@@ -62,15 +67,19 @@ Per video: captions (`youtube-transcript-api`, 429 retried) → yt-dlp `.vtt` su
 
 The folder is the sanitized yt-dlp playlist title (falling back to the playlist id with a logged warning), plus a `.playlist.json` marker holding the id/title/url. The marker lets `--digest` map a playlist id back to its folder offline, and makes the digest label that section with the playlist name instead of each video's uploading channel. Within one run, `collect_all_channels` shares a seen-id set so a video in both a playlist and a channel is queued once; across runs, `find_summary_in_other_folders` finds it in whichever folder already owns it.
 
-`build_and_deliver_digest` writes `digest_YYYYMMDD.md` + `.docx` only. It does **not** call Telegram. The name is historical.
+`build_and_deliver_digest` writes `digest_YYYYMMDD.md` + `.docx` only. It does **not** call Telegram. The name is historical. `collect_digest_items` also accepts `YYYYMMDD_tweets.md` (no YouTube id); SOURCE is `X desk`.
+
+### `tweet_pull.py`
+
+Standalone CLI and the daily-run phase after YouTube, before digest. Reads `tweets.txt`, calls `GET https://api.twitterapi.io/twitter/user/last_tweets` (`userName`, `includeReplies=false`, cursor pages), filters `createdAt` to the IST content window, keeps originals + quotes (drops replies/RTs), caps 20 per handle, summarizes the combined notes with `TWEET_SYSTEM` on `qwen3.5:2b`, writes `summaries/X desk/YYYYMMDD_tweets.md`. Sleeps ≥5s between handles. Missing `TWITTERAPI_IO_KEY` raises `TweetPullError` (job fails). Per-handle 401/429: backoff and continue. Zero kept tweets: no file. Existing day’s file: skip rewrite.
 
 ### `daily_run.py`
 
-Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3+** Ollama summarize, digest, brief. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, runs `brief_core.run_pipeline` and `sendDocument`s **only** the brief.
+Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3** Ollama per-video summarize. **Phase 3b** `tweet_pull` (X desk). **Phase 3c+** digest and brief only if `newly_summarized >= 1` from YouTube. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, runs `brief_core.run_pipeline` and sends **only** the brief: Telegram `sendDocument` (can fail the job) and Blueticks WhatsApp document (skip or log on failure; does not fail the job). `--no-telegram` skips both.
 
 ### `analyst_brief.py`
 
-Own CLI: `analyst_brief.py summaries/digest_YYYYMMDD.docx`. Does not fetch YouTube. `--telegram` sends the brief only.
+Own CLI: `analyst_brief.py summaries/digest_YYYYMMDD.docx`. Does not fetch YouTube. `--telegram` sends the brief on Telegram and, if configured, WhatsApp via Blueticks.
 
 ### `brief_core.py`
 
@@ -88,7 +97,7 @@ Ollama `prompt_eval_count` / `eval_count` (and OpenRouter `usage.prompt_tokens` 
 
 ## IST lookback window
 
-The lookback is `DEFAULT_LOOKBACK_DAYS` (**1**, defined in `token_usage.py`) IST calendar days ending with the content day. A 7:00 a.m. IST run on **26 Aug** covers videos published **25 Aug 00:00 ≤ t < 26 Aug 00:00 Asia/Kolkata**.
+The lookback is `DEFAULT_LOOKBACK_DAYS` (**1**, defined in `token_usage.py`) IST calendar days ending with the content day. A 7:00 a.m. IST run on **26 Aug** covers videos **and tweets** published **25 Aug 00:00 ≤ t < 26 Aug 00:00 Asia/Kolkata**.
 
 - Output filenames and the CSV `date` column use the **content** day (`2026-08-25`, `digest_20260825.*`) — the last day of the window, not its span.
 - The digest accepts per-video files stamped with **any** day in the window (`ist_content_days`), which at the 1-day default is just the content day itself; a wider `--days N` pulls in the earlier days too.
@@ -102,4 +111,4 @@ Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. One 
 
 ## Why brief-only Telegram
 
-The digest is a faithful rollup of per-video TL;DRs, grouped by **source**. The brief regroups by **desk**, ranks a BLUF, and is the single file meant to be read on the phone. Sending both duplicated the day and mixed an intermediate artifact with the product. `daily_run` therefore sends one `sendDocument` (caption `Analyst brief YYYY-MM-DD`). Failure pings are short **text**, not a second document.
+The digest is a faithful rollup of per-video TL;DRs, grouped by **source**. The brief regroups by **desk**, ranks a BLUF, and is the single file meant to be read on the phone. Sending both duplicated the day and mixed an intermediate artifact with the product. `daily_run` therefore sends one Telegram `sendDocument` (caption `Analyst brief YYYY-MM-DD`) and the same `.docx` on WhatsApp when Blueticks env is set. Failure pings are short **text**, not a second document.

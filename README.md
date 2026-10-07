@@ -20,6 +20,7 @@ notepad .env        # fill in the keys (see below)
 **What you need:**
 - **Ollama** running locally with `qwen3.5:2b` (`ollama serve` / the Windows app). Default `LLM_BACKEND=ollama`.
 - `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` — for delivery (see **Telegram setup** below). Leave them blank to print summaries in the terminal instead.
+- **Optional** `BLUETICKS_API_KEY` + `BLUETICKS_TO` — same analyst brief via Blueticks WhatsApp (see **[docs/OPERATIONS.md](docs/OPERATIONS.md)**). Missing key or empty `BLUETICKS_TO` skips WhatsApp; they do not fail the job.
 - **Optional** `OPENROUTER_API_KEY` — fallback if Ollama is down, or set `LLM_BACKEND=openrouter`.
 - **Optional Whisper:** point `WHISPER_PYTHON` at the existing Substack faster-whisper venv (see `env.example`), or `WHISPER_CLI` with `{input}` / `{output}`. Then `GROQ_API_KEY` / OpenRouter STT only if local Whisper fails.
 
@@ -27,7 +28,7 @@ Copy `env.example` to `.env` and fill values. Never commit `.env`.
 
 ## Telegram setup (Windows)
 
-Single-video delivery is plain text via Bot API `sendMessage` (no Markdown parse mode). Messages longer than ~4096 characters are split automatically. The scheduled daily job sends the **analyst brief** `.md` via `sendDocument` (caption like `Analyst brief YYYY-MM-DD`). The digest `.docx` / `.md` stay local and are not sent. `--no-telegram` writes files and prints to the terminal, and never calls Telegram.
+Single-video delivery is plain text via Bot API `sendMessage` (no Markdown parse mode). Messages longer than ~4096 characters are split automatically. The scheduled daily job sends the **analyst brief** `.docx` via Telegram `sendDocument` and, if Blueticks env is set, the same file as a WhatsApp document. The digest `.docx` / `.md` stay local and are not sent. `--no-telegram` writes files and prints to the terminal, and never calls Telegram or WhatsApp.
 
 1. In Telegram, open **@BotFather** → `/newbot` → follow the prompts. Copy the bot token.
 2. Paste it into `.env` as `TELEGRAM_BOT_TOKEN=...` (same folder as `yt_summarize.py`; start from `env.example` if needed).
@@ -89,7 +90,7 @@ Summaries are saved under `./summaries/<ChannelHandle>/` with the video id in th
 
 The daily digest is one file per **IST content day**: `summaries/digest_YYYYMMDD.md` and `summaries/digest_YYYYMMDD.docx` (overwritten if that day’s files already exist). A 7:00 a.m. IST run on 26 Aug writes `digest_20260825.*` covering videos published 25 Aug 00:00–26 Aug 00:00 Asia/Kolkata (the digest picks up per-video files stamped with any day the window covers, which is just 25 Aug at the 1-day default). `--channels FILE` auto-builds and sends the digest only if **≥1** video was newly summarized in that run. `--digest` rebuilds from existing files even when nothing is new (optionally limited to `--channels FILE`). Per-video `.md` files are unchanged. Ad-hoc `--days N` without `--date` / `--ist-yesterday` still uses a UTC rolling window.
 
-Pacing (env or CLI): `--caption-delay` / `CAPTION_DELAY_SECONDS` **before each caption fetch** in a channel batch (default **15s**, same as `REQUEST_DELAY_SECONDS`), `--channel-delay` between channels (default **15s**), `--max-retries` on HTTP 429. Caption timedtext 429s get **5 attempts** with **15s–2 min** backoff (not treated as “no captions”). If YouTube rate-limits captions, wait before rerunning the full batch — do not hammer timedtext. Omit `--no-telegram` when you want delivery; use `--no-telegram` to print only / skip Telegram. Re-runs skip videos that already have a local `.md`; those are not resent as individual Telegram messages. A `--channels` digest run also skips per-video Telegram. The scheduled job sends only the analyst brief `.md`, not the combined digest `.docx`.
+Pacing (env or CLI): `--caption-delay` / `CAPTION_DELAY_SECONDS` **before each caption fetch** in a channel batch (default **15s**, same as `REQUEST_DELAY_SECONDS`), `--channel-delay` between channels (default **15s**), `--max-retries` on HTTP 429. Caption timedtext 429s get **5 attempts** with **15s–2 min** backoff (not treated as “no captions”). If YouTube rate-limits captions, wait before rerunning the full batch — do not hammer timedtext. Omit `--no-telegram` when you want delivery; use `--no-telegram` to print only / skip Telegram. Re-runs skip videos that already have a local `.md`; those are not resent as individual Telegram messages. A `--channels` digest run also skips per-video Telegram. The scheduled job sends only the analyst brief `.docx`, not the combined digest `.docx`.
 
 ## Analyst brief (Daily Digest → Obsidian)
 
@@ -99,7 +100,7 @@ Turns a `summaries/digest_YYYYMMDD.docx` into an Obsidian morning note. Own CLI 
 .\.venv\Scripts\python.exe analyst_brief.py summaries/digest_20260825.docx
 ```
 
-Writes `summaries/analyst-brief-YYYY-MM-DD.md` (same folder as the digest; same path on re-run). Uses Ollama `qwen3.5:2b` by default (`OLLAMA_MODEL`). Optional: `--model`, `--date YYYY-MM-DD`, `-o PATH`, `--telegram` (sendDocument the brief only).
+Writes `summaries/analyst-brief-YYYY-MM-DD.docx` (same folder as the digest; same path on re-run; debug `.md` kept). Uses Ollama `qwen3.5:2b` by default (`OLLAMA_MODEL`). Optional: `--model`, `--date YYYY-MM-DD`, `-o PATH`, `--telegram` (sendDocument the brief `.docx` on Telegram, and WhatsApp via Blueticks if configured).
 
 Parse is generic (H2 source sections, not a hard-coded channel list). The LLM segments and enriches items; desks, YAML, and markdown are assembled in code.
 
@@ -113,9 +114,9 @@ Windows Task Scheduler runs **`CR_workflow Daily Brief`** every day at **07:00 I
 2. **Phase 1:** captions only (no GPU). Sleeps **before** each caption fetch (default 15s). Timedtext 429 is retried per video, then yt-dlp subs. One video’s 429 does not abort the batch.
 3. **Phase 2:** all queued Whisper jobs (local faster-whisper first), then **unload Whisper** so VRAM is free.
 4. **Phase 3+:** Ollama summarize + digest + analyst brief (never overlapping Whisper GPU). Skip already-saved ids; skip >90 min.
-5. If **≥1 new video**: build `digest_YYYYMMDD.md` + `.docx` (local only), then `analyst-brief-YYYY-MM-DD.md` and Telegram `sendDocument` **only the brief**.
-6. If **0 new videos**: skip digest, skip analyst brief, skip the brief file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure Telegram.
-7. If the Python job **exits non-zero** (Ollama down with no fallback, crash, Telegram send of the brief fails), send a **short Telegram text** ping that it failed (no secrets). “No new videos” is success.
+5. If **≥1 new video**: build `digest_YYYYMMDD.md` + `.docx` (local only), then `analyst-brief-YYYY-MM-DD.docx` and send **only the brief** (Telegram `sendDocument`; Blueticks WhatsApp document if those keys are set).
+6. If **0 new videos**: skip digest, skip analyst brief, skip the brief file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping.
+7. If the Python job **exits non-zero** (Ollama down with no fallback, crash, Telegram send of the brief fails), send a **short Telegram text** ping that it failed (no secrets). WhatsApp gets the same short ping if configured (best-effort). “No new videos” is success. A WhatsApp brief-send failure is logged and does **not** fail the job.
 
 Output filenames and the CSV `date` column use the **content day** (yesterday IST — the 1-day lookback window), not the morning’s date. Logs use the **run-morning** IST date: `logs/daily_YYYYMMDD.log`.
 

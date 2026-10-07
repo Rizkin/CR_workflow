@@ -22,6 +22,14 @@ class RedactTests(unittest.TestCase):
                 "GROQ_API_KEY": "gsk_unittest_groq_key",
                 "TELEGRAM_BOT_TOKEN": "123456789:AAHunittestBotTokenValueXX",
                 "TELEGRAM_CHAT_ID": "-1001234567890",
+                "TWITTERAPI_IO_KEY": "new1_unittest_twitterapi_io_key",
+                "BLUETICKS_API_KEY": "bt_live_unittest_blueticks_key_xx",
+                "BLUETICKS_TO": "+919800000000",
+                "BLUETICKS_TO_OVERRIDE": "+61452402793",
+                "BLUETICKS_TO_OVERRIDE_DATE": "2026-09-15",
+                "WHATSAPP_TOKEN": "EAAG_unittest_whatsapp_token_value_xx",
+                "WHATSAPP_TO": "919800000000",
+                "WHATSAPP_PHONE_NUMBER_ID": "123456789012345",
             },
             clear=False,
         )
@@ -35,13 +43,29 @@ class RedactTests(unittest.TestCase):
             "https://api.telegram.org/bot123456789:AAHunittestBotTokenValueXX/sendDocument "
             "chat_id=-1001234567890 "
             "TELEGRAM_CHAT_ID=-1001234567890 "
-            "gsk_unittest_groq_key"
+            "gsk_unittest_groq_key "
+            "TWITTERAPI_IO_KEY=new1_unittest_twitterapi_io_key "
+            "BLUETICKS_API_KEY=bt_live_unittest_blueticks_key_xx "
+            "Bearer bt_live_unittest_blueticks_key_xx "
+            "BLUETICKS_TO=+919800000000 "
+            "BLUETICKS_TO_OVERRIDE=+61452402793 "
+            "BLUETICKS_TO_OVERRIDE_DATE=2026-09-15 "
+            "WHATSAPP_TOKEN=EAAG_unittest_whatsapp_token_value_xx "
+            "Bearer EAAG_unittest_whatsapp_token_value_xx "
+            "WHATSAPP_TO=919800000000"
         )
         out = error_log.redact(raw)
         self.assertNotIn("sk-or-v1-unittest-openrouter-key", out)
         self.assertNotIn("AAHunittestBotTokenValueXX", out)
         self.assertNotIn("-1001234567890", out)
         self.assertNotIn("gsk_unittest_groq_key", out)
+        self.assertNotIn("new1_unittest_twitterapi_io_key", out)
+        self.assertNotIn("bt_live_unittest_blueticks_key_xx", out)
+        self.assertNotIn("+919800000000", out)
+        self.assertNotIn("+61452402793", out)
+        self.assertNotIn("2026-09-15", out)
+        self.assertNotIn("EAAG_unittest_whatsapp_token_value_xx", out)
+        self.assertNotIn("919800000000", out)
         self.assertIn("[redacted]", out)
 
 

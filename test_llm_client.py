@@ -162,7 +162,7 @@ class OllamaChatTests(unittest.TestCase):
             llm_client.reset_backend()
             with patch.object(
                 llm_client,
-                "ollama_healthy",
+                "ensure_ollama_running",
                 return_value=(False, "Ollama not reachable at http://127.0.0.1:11434 (ConnectionError)"),
             ):
                 with self.assertRaises(llm_client.LlmError) as ctx:
@@ -187,7 +187,7 @@ class OllamaChatTests(unittest.TestCase):
             llm_client.reset_backend()
             with patch.object(
                 llm_client,
-                "ollama_healthy",
+                "ensure_ollama_running",
                 return_value=(False, "Ollama not reachable"),
             ):
                 backend = llm_client.resolve_backend(force=True)
@@ -195,6 +195,23 @@ class OllamaChatTests(unittest.TestCase):
             with patch.object(llm_client.requests, "post", return_value=_Resp(or_payload)):
                 text = llm_client.chat("s", "u")
         self.assertEqual(text, "from-or")
+
+    def test_ensure_ollama_starts_app_then_reports_up(self) -> None:
+        pings = [
+            (False, "Ollama not reachable at http://127.0.0.1:11434 (ConnectionError)"),
+            (False, "Ollama not reachable at http://127.0.0.1:11434 (ConnectionError)"),
+            (True, "Ollama ok (qwen3.5:2b at http://127.0.0.1:11434)"),
+        ]
+        fake = r"C:\Users\rizwa\AppData\Local\Programs\Ollama\ollama app.exe"
+        with patch.object(llm_client, "ollama_healthy", side_effect=pings):
+            with patch.object(llm_client, "resolve_ollama_app", return_value=fake):
+                with patch.object(llm_client, "_launch_ollama") as launch:
+                    ok, detail = llm_client.ensure_ollama_running(wait=5, interval=0)
+        self.assertTrue(ok)
+        self.assertIn("Ollama ok", detail)
+        launch.assert_called_once_with(fake)
+        self.assertNotIn("sk-", detail)
+        self.assertNotIn("Bearer", detail)
 
     def test_tags_detect_qwen_model(self) -> None:
         tags = {"models": [{"name": "qwen2.5:7b"}, {"name": "other:latest"}]}

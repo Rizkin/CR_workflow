@@ -1,0 +1,14 @@
+# One X handle or x.com / twitter.com URL per line.
+# Blank lines and lines starting with # are ignored.
+# Usage: python tweet_pull.py --date YYYY-MM-DD
+#
+# Combined notes go to summaries/X desk/YYYYMMDD_tweets.md (not per-handle files).
+
+MarioNawfal
+policytensor
+zerohedge
+unusual_whales
+HormuzLetter
+KobeissiLetter
+Macrobysunil
+vinodsrinivasan

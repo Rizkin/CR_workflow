@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import random
+import shutil
+import subprocess
 import sys
 import time
 from typing import Any
@@ -57,6 +59,10 @@ def _env_bool(name: str, default: bool) -> bool:
 MAX_RETRIES = max(0, _env_int("MAX_RETRIES", 5))
 HEALTH_TIMEOUT = max(1.0, _env_float("OLLAMA_HEALTH_TIMEOUT", 5.0))
 CHAT_TIMEOUT = max(30.0, _env_float("OLLAMA_CHAT_TIMEOUT", 600.0))
+# After wake-from-sleep the Windows app can be "running" with a dead API.
+# Preflight starts the desktop app, then polls /api/tags for this long.
+OLLAMA_START_WAIT_SEC = 75.0
+OLLAMA_START_POLL_SEC = 2.0
 # num_gpu is transformer layers on GPU (not GPU utilization). ollama ps
 # PROCESSOR % is VRAM vs RAM, not a utilization slider. Summary/JSON options
 # use num_ctx 16384 (reasoning quality on 2B, not KV cost). GPU default 99.
@@ -75,7 +81,7 @@ OPTS_SUMMARY: dict[str, Any] = {
     "presence_penalty": 0.3,
     "repeat_penalty": 1.0,
     "num_ctx": 16384,
-    "num_predict": 900,
+    "num_predict": 2800,
     "seed": 7,
 }
 OPTS_JSON: dict[str, Any] = {**OPTS_SUMMARY, "temperature": 0.0, "num_predict": 400}
@@ -212,6 +218,99 @@ def ollama_healthy(*, model: str | None = None) -> tuple[bool, str]:
     return False, f"Ollama is up but model {target!r} is not installed (ollama pull {target})"
 
 
+def resolve_ollama_app() -> str | None:
+    """Path to the Ollama desktop app (or CLI). OLLAMA_APP wins if it is a file.
+
+    This laptop: C:\\Users\\rizwa\\AppData\\Local\\Programs\\Ollama\\ollama app.exe
+    """
+    override = (os.getenv("OLLAMA_APP") or "").strip().strip('"')
+    if override and os.path.isfile(override):
+        return override
+    local = os.environ.get("LOCALAPPDATA") or ""
+    program_files = os.environ.get("ProgramFiles") or os.environ.get("PROGRAMFILES") or ""
+    roots: list[str] = []
+    if local:
+        roots.append(os.path.join(local, "Programs", "Ollama"))
+    if program_files:
+        roots.append(os.path.join(program_files, "Ollama"))
+    for root in roots:
+        for name in ("ollama app.exe", "ollama.exe"):
+            candidate = os.path.join(root, name)
+            if os.path.isfile(candidate):
+                return candidate
+    found = shutil.which("ollama")
+    return found or None
+
+
+def _ollama_launch_argv(path: str) -> list[str]:
+    """Desktop app with no extra args; `ollama serve` only if the app path is missing."""
+    name = os.path.basename(path).lower()
+    if name == "ollama app.exe":
+        return [path]
+    parent = os.path.basename(os.path.dirname(os.path.abspath(path))).lower()
+    if name in {"ollama.exe", "ollama"} and parent == "ollama":
+        return [path]
+    return [path, "serve"]
+
+
+def _launch_ollama(path: str) -> None:
+    """Start Ollama detached. Do not wait on the GUI."""
+    argv = _ollama_launch_argv(path)
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        flags = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+        flags |= int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        kwargs["creationflags"] = flags
+        kwargs["close_fds"] = False
+    else:
+        kwargs["start_new_session"] = True
+        kwargs["close_fds"] = True
+    subprocess.Popen(argv, **kwargs)
+
+
+def ensure_ollama_running(
+    *,
+    wait: float | None = None,
+    interval: float | None = None,
+) -> tuple[bool, str]:
+    """If /api/tags is down, start the desktop app and poll until it is up.
+
+    Returns the same (ok, detail) shape as ollama_healthy(). Does not fall
+    back to OpenRouter — callers do that after this returns False.
+    """
+    ok, detail = ollama_healthy()
+    if ok:
+        return ok, detail
+    if "is up but model" in detail:
+        return ok, detail
+
+    wait_s = OLLAMA_START_WAIT_SEC if wait is None else max(0.0, float(wait))
+    poll_s = OLLAMA_START_POLL_SEC if interval is None else max(0.0, float(interval))
+    path = resolve_ollama_app()
+    if path:
+        _log("Starting Ollama app...")
+        try:
+            _launch_ollama(path)
+        except OSError as e:
+            _log(f"Ollama app failed to start ({type(e).__name__})")
+    else:
+        _log("Ollama app path not found; waiting in case the API is waking up...")
+
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        time.sleep(poll_s)
+        ok, detail = ollama_healthy()
+        if ok:
+            _log("Ollama is up")
+            return ok, detail
+    _log(f"Ollama did not become reachable within {wait_s:.0f}s")
+    return False, detail
+
+
 def _fallback_allowed() -> bool:
     return bool(OPENROUTER_API_KEY)
 
@@ -230,7 +329,7 @@ def resolve_backend(*, force: bool = False) -> str:
             )
         _resolved_backend = "openrouter"
         return _resolved_backend
-    ok, detail = ollama_healthy()
+    ok, detail = ensure_ollama_running()
     if ok:
         _resolved_backend = "ollama"
         return _resolved_backend
@@ -369,7 +468,7 @@ def ollama_chat(
     assert_fits_context(
         f"{system}\n{user}",
         int(options.get("num_ctx") or DEFAULT_OLLAMA_NUM_CTX),
-        num_predict=int(options.get("num_predict") or 900),
+        num_predict=int(options.get("num_predict") or 2800),
     )
     payload: dict[str, Any] = {
         "model": model,

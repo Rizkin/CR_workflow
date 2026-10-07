@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import brief_core as bc
@@ -76,6 +77,117 @@ class SchemaAndSourceTests(unittest.TestCase):
                 texts = bc.segment_section(section, "qwen3.5:2b")
         self.assertEqual(texts, ["Only one short paragraph here."])
         self.assertEqual(chat.call_args.kwargs.get("format"), bc.SEGMENT_SCHEMA)
+
+
+def _item(**overrides: object) -> dict:
+    row = {
+        "headline": "10-year yield hits 4.92%",
+        "bullets": ["The 10-year Treasury yield rose to 4.92%."],
+        "implication": "He says refinancing gets harder.",
+        "region": "us",
+        "asset_class": "rates-fi",
+        "conviction": "med",
+        "desk": "markets",
+        "source": "CapitalCosm",
+        "src_slug": "capitalcosm",
+        "catalysts": [],
+        "source_text": "The 10-year Treasury yield rose to 4.92%.",
+    }
+    row.update(overrides)
+    return row
+
+
+class BriefRenderCleanupTests(unittest.TestCase):
+    def test_omits_empty_desks_and_metadata_headers(self) -> None:
+        md = bc.render_brief(
+            date_iso="2026-09-11",
+            items=[
+                _item(),
+                _item(
+                    headline="TITLE: Is This The End Of The World Financial System?",
+                    bullets=["TITLE: Is This The End Of The World Financial System?"],
+                    desk="cross-cutting",
+                ),
+                _item(
+                    headline="URL: https://youtu.be/LvGaZkbGtu0",
+                    bullets=["URL: https://youtu.be/LvGaZkbGtu0"],
+                    desk="cross-cutting",
+                ),
+                _item(
+                    headline="ID: LvGaZkbGtu0",
+                    bullets=["ID: LvGaZkbGtu0"],
+                    desk="cross-cutting",
+                ),
+                _item(
+                    headline="SOURCE: CapitalCosm",
+                    bullets=["Source: CapitalCosm"],
+                    desk="cross-cutting",
+                ),
+            ],
+            bluf=[
+                "TITLE: Is This The End Of The World Financial System?",
+                "URL: https://youtu.be/LvGaZkbGtu0",
+                "ID: LvGaZkbGtu0",
+                "The 10-year yield is 4.92% as investors sell bonds.",
+            ],
+            watch=["PPI print this week"],
+        )
+        self.assertIn("## Markets", md)
+        self.assertNotIn("## Commodities & Metals", md)
+        self.assertNotIn("## India Macro & Domestic", md)
+        self.assertNotIn("## Geopolitics & Security", md)
+        self.assertNotIn("No items tagged to this desk today.", md)
+        self.assertNotIn("TITLE:", md)
+        self.assertNotIn("URL:", md)
+        self.assertNotIn("ID:", md)
+        self.assertNotIn("SOURCE:", md)
+        self.assertNotIn("youtu.be", md)
+        self.assertNotIn("LvGaZkbGtu0", md)
+        self.assertIn("#src/capitalcosm", md)
+        self.assertIn("The 10-year yield is 4.92%", md)
+
+    def test_drops_channel_explainer_headlines(self) -> None:
+        md = bc.render_brief(
+            date_iso="2026-09-11",
+            items=[
+                _item(
+                    headline="CapitalCosm provides a comprehensive overview of its investment strategy and portfolio performance.",
+                    bullets=[
+                        "The firm focuses on global equities, bonds, and alternative investments.",
+                        "Yields rose to 4.92% on the 10-year.",
+                    ],
+                    desk="cross-cutting",
+                ),
+            ],
+            bluf=["CapitalCosm provides a comprehensive overview of its investment strategy."],
+            watch=[],
+        )
+        self.assertNotIn("provides a comprehensive overview", md)
+        self.assertNotIn("investment strategy", md)
+        self.assertIn("Yields rose to 4.92%", md)
+
+    def test_helpers_classify_metadata_and_explainers(self) -> None:
+        self.assertTrue(bc.is_metadata_line("TITLE: A video"))
+        self.assertTrue(bc.is_metadata_line("https://youtu.be/LvGaZkbGtu0"))
+        self.assertTrue(bc.is_metadata_line("LvGaZkbGtu0"))
+        self.assertFalse(bc.is_metadata_line("stagflation"))
+        self.assertTrue(
+            bc.is_source_explainer(
+                "CapitalCosm provides a comprehensive overview of its investment strategy.",
+                "CapitalCosm",
+            )
+        )
+        self.assertFalse(
+            bc.is_source_explainer("The 10-year yield rose to 4.92%.", "CapitalCosm")
+        )
+
+
+class OutputPathTests(unittest.TestCase):
+    def test_default_output_path_is_docx(self) -> None:
+        digest = Path(r"D:\CR_workflow\summaries\digest_20260914.docx")
+        out = bc.default_output_path(digest, "2026-09-14")
+        self.assertEqual(out.name, "analyst-brief-2026-09-14.docx")
+        self.assertEqual(out.suffix, ".docx")
 
 
 if __name__ == "__main__":

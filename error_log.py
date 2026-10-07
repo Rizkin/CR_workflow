@@ -37,6 +37,14 @@ SECRET_ENV_NAMES = (
     "GROQ_API_KEY",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
+    "TWITTERAPI_IO_KEY",
+    "BLUETICKS_API_KEY",
+    "BLUETICKS_TO",
+    "BLUETICKS_TO_OVERRIDE",
+    "BLUETICKS_TO_OVERRIDE_DATE",
+    "WHATSAPP_TOKEN",
+    "WHATSAPP_TO",
+    "WHATSAPP_PHONE_NUMBER_ID",
 )
 
 _JOURNAL_HEADER = """# Error journal
@@ -44,7 +52,7 @@ _JOURNAL_HEADER = """# Error journal
 Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 **Who writes what**
-- Scripts auto-append **open stubs** on job-level failures, and append the same events (plus LLM hard failures and failed Telegram sends of the analyst brief) to `logs/errors.log`. API keys, bot tokens, and chat ids are redacted.
+- Scripts auto-append **open stubs** on job-level failures, and append the same events (plus LLM hard failures and failed Telegram/WhatsApp sends of the analyst brief) to `logs/errors.log`. API keys, bot tokens, and chat ids are redacted.
 - If a later **`daily_run` succeeds** (exit 0) while the latest `daily_run` stub is still **open stub**, scripts mark that stub **recovered**. That means the job ran to completion, not that the root cause is proven.
 - Full RCA (symptom / impact / root cause / fix) is written when we debug in chat. Past issues from this project are backfilled below as **fixed**.
 
@@ -58,6 +66,7 @@ Human-readable debug/fix record for CR_workflow. **Newest entries first.**
 
 _BOT_TOKEN = re.compile(r"\b\d{8,}:[A-Za-z0-9_-]{20,}\b")
 _SK_KEY = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
+_BT_LIVE = re.compile(r"bt_live_[A-Za-z0-9_-]+")
 _BEARER = re.compile(r"Bearer\s+\S+", re.I)
 _KEY_ASSIGN = re.compile(
     r"(api[_-]?key|bot[_-]?token|token|password|authorization)\s*[:=]\s*\S+",
@@ -86,6 +95,7 @@ def redact(text: str) -> str:
     s = _BOT_URL.sub(r"\1[redacted]", s)
     s = _BOT_TOKEN.sub("[redacted]", s)
     s = _SK_KEY.sub("[redacted]", s)
+    s = _BT_LIVE.sub("[redacted]", s)
     s = _BEARER.sub("Bearer [redacted]", s)
     s = _KEY_ASSIGN.sub(r"\1=[redacted]", s)
     s = _CHAT_ID_LABEL.sub(r"\1 [redacted]", s)

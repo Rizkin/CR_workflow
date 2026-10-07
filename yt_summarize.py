@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import random
 import re
@@ -88,6 +89,7 @@ from postprocess import MAX_TAGS as POST_MAX_TAGS
 from postprocess import apply_summary_guard
 from transcript_filter import filter_transcript
 import whisper_local
+from tweet_pull import X_DESK_NAME, is_tweets_summary_file
 
 load_dotenv()
 
@@ -118,8 +120,8 @@ CHUNK_TARGET_WORDS = int(os.getenv("CHUNK_TARGET_WORDS", "1800"))
 CHUNK_OVERLAP_WORDS = int(os.getenv("CHUNK_OVERLAP_WORDS", "150"))
 CHUNK_MIN_TAIL_RATIO = float(os.getenv("CHUNK_MIN_TAIL_RATIO", "0.40"))
 DIGEST_MAX_WORDS_SINGLE_PASS = int(os.getenv("DIGEST_MAX_WORDS_SINGLE_PASS", "3500"))
-MAX_KEY_POINTS_SINGLE = int(os.getenv("MAX_KEY_POINTS_SINGLE", "10"))
-MAX_KEY_POINTS_LONG = int(os.getenv("MAX_KEY_POINTS_LONG", "12"))
+MAX_KEY_POINTS_SINGLE = int(os.getenv("MAX_KEY_POINTS_SINGLE", "20"))
+MAX_KEY_POINTS_LONG = int(os.getenv("MAX_KEY_POINTS_LONG", "24"))
 CHUNK_BULLETS_MIN = 3
 CHUNK_BULLETS_MAX = 8
 # When a hard word cut would land mid-sentence, snap to the nearest . ? ! inside
@@ -128,10 +130,14 @@ CHUNK_SENTENCE_SNAP_WORDS = 80
 TIMESTAMP_GAP_SECONDS = 2.0
 
 # Cap for the FINAL_SYSTEM summary. Tags/Entities are the last lines emitted, so a
-# truncated long-interview summary loses exactly those fields. ~20 bullets plus
-# TL;DR, Tags, and Entities lands near 1200, so the old default had no headroom.
-# This is a ceiling, not a target: short summaries stop early and cost nothing.
-SUMMARY_MAX_TOKENS = int(os.getenv("SUMMARY_MAX_TOKENS", "2000"))
+# truncated long-interview summary loses exactly those fields. A 12k-word
+# transcript needs ~600 body words (~800+ tokens) plus TL;DR/Tags/Entities; the
+# old 900-token default cut those mid-sentence. Ceiling, not a target.
+SUMMARY_MAX_TOKENS = int(os.getenv("SUMMARY_MAX_TOKENS", "2800"))
+# Digest body is stitched from on-disk extracts. This cap is only for the short
+# daily TL;DR (3–5 sentences). The old 900-token full-rewrite hit num_predict
+# mid-bullet on a 5-source day and still wrote the file.
+DIGEST_MAX_TOKENS = int(os.getenv("DIGEST_MAX_TOKENS", "800"))
 
 # Audio is split into segments this long (seconds) before Whisper, so each file
 # stays far under Groq's upload limit even for a multi-hour video.
@@ -168,8 +174,9 @@ FINAL_SYSTEM = (
     "Entities: Federal Reserve, BIS, Jerome Powell\n"
     "\n"
     "BULLETS\n"
-    "- One idea per bullet, 1-2 sentences.\n"
+    "- One idea per bullet, 2-4 sentences. Include the figures and the argument, not a one-line gloss.\n"
     "- Order by the video's sequence, not by importance.\n"
+    "- Never describe the channel or show. No 'X provides an overview of its strategy'. Only claims from the talk.\n"
     "- Attribute, never assert: \"He argues...\", \"She cites...\". Keep hedges: might, expects, roughly.\n"
     "- Copy numbers, dates, tickers and names exactly as spoken. Do not round, convert or correct.\n"
     "- If two speakers disagree, say who holds which view.\n"
@@ -221,27 +228,19 @@ REDUCE_USER_PREFIX = (
 )
 
 DIGEST_SYSTEM = (
-    "Combine already-written video summaries into one daily digest. Use only these notes. "
+    "Write a 3-5 sentence daily TL;DR from already-written notes. Use only these notes. "
     "Invent nothing: no claims, numbers, names, dates, videos or sources.\n"
     "\n"
-    "OUTPUT EXACTLY:\n"
-    "\n"
+    "OUTPUT EXACTLY one block:\n"
     "TL;DR: <3-5 sentences. Themes and concrete claims that appear in more than one source, "
     "plus any single-source claim that carries a number, a date or a named actor.>\n"
     "\n"
-    "## <source name, copied exactly>\n"
-    "- <bullet from that source only>\n"
-    "- <bullet from that source only>\n"
-    "\n"
     "RULES\n"
     "- First line is TL;DR:\n"
-    "- One section per SOURCE value in the notes. The heading is that string copied exactly. "
-    "Never replace it with a video's uploader name.\n"
-    "- Only sources that appear in the notes.\n"
-    "- 3-6 bullets per source. Name the video title when one source has more than one video.\n"
+    "- Cover every SOURCE that carries a number, a date or a named actor.\n"
     "- Keep numbers, names, tickers and dates as written.\n"
-    "- English. No document title, no date heading, no preamble, no closing.\n"
-    "- Stop after the last source section."
+    "- English. No headings, no bullets, no document title, no date, no closing.\n"
+    "- Stop after the TL;DR."
 )
 
 DIGEST_MAP_USER_PREFIX = (
@@ -414,37 +413,69 @@ def effective_max_words_single_pass() -> int:
     return max(500, MAX_WORDS_SINGLE_PASS)
 
 
+def summary_body_word_floor(transcript_words: int) -> int:
+    """Minimum summary body words: max(125, ceil(transcript_words / 20)).
+
+    A 12k-word transcript → 600; a 2k-word video stays at the 125 floor.
+    """
+    n = max(0, int(transcript_words or 0))
+    return max(125, math.ceil(n / 20) if n else 125)
+
+
 def bullet_target(word_count: int, *, reduce: bool = False) -> int:
-    """Inject a single integer. A 2B cannot judge duration from an unpunctuated transcript."""
+    """Inject a single integer. A 2B cannot judge duration from an unpunctuated transcript.
+
+    20–40 min videos get more bullets so the word floor is reachable without filler.
+    """
     minutes = (word_count or 0) / 130.0
+    floor = summary_body_word_floor(word_count)
+    from_floor = max(4, math.ceil(floor / 32))
     if minutes < 8:
-        n = 4
-    elif minutes < 20:
         n = 6
-    elif minutes < 45:
+    elif minutes < 20:
         n = 8
+    elif minutes < 40:
+        n = 12
+    elif minutes < 60:
+        n = 16
     else:
-        n = MAX_KEY_POINTS_LONG if reduce else MAX_KEY_POINTS_SINGLE
-    if reduce:
-        return min(MAX_KEY_POINTS_LONG, max(n, 8 if minutes >= 45 else n))
-    return n
+        n = 20
+    n = max(n, from_floor)
+    hard_cap = max(
+        MAX_KEY_POINTS_LONG if reduce else MAX_KEY_POINTS_SINGLE,
+        24 if reduce else 20,
+    )
+    return min(hard_cap, n)
 
 
 def single_pass_user(title: str, channel: str, n_bullets: int, transcript: str) -> str:
+    floor = summary_body_word_floor(len((transcript or "").split()))
     return (
         f"Video title: {title}\n"
         f"Channel: {channel}\n"
         f"Write exactly {n_bullets} bullets and at most {MAX_TAGS} tags.\n"
+        f"Write at least {floor} words in the TL;DR plus Key points "
+        f"(cover arguments and figures; do not pad with filler).\n"
         f"\n"
         f"Transcript:\n{transcript}"
     )
 
 
-def reduce_user(title: str, channel: str, n_bullets: int, chunk_blocks: str) -> str:
+def reduce_user(
+    title: str,
+    channel: str,
+    n_bullets: int,
+    chunk_blocks: str,
+    *,
+    transcript_words: int = 0,
+) -> str:
+    floor = summary_body_word_floor(transcript_words or len((chunk_blocks or "").split()))
     return (
         f"Video title: {title}\n"
         f"Channel: {channel}\n"
         f"Write exactly {n_bullets} bullets and at most {MAX_TAGS} tags.\n"
+        f"Write at least {floor} words in the TL;DR plus Key points "
+        f"(cover arguments and figures; do not pad with filler).\n"
         f"\n"
         f"{REDUCE_USER_PREFIX}"
         f"{chunk_blocks}"
@@ -624,9 +655,114 @@ def parse_channels_file(path: Path) -> list[str]:
     return channels
 
 
+_YTDLP_AUTH_LOGGED = False
+
+
+def _ytdlp_cookies_configured() -> bool:
+    return bool(
+        (os.getenv("YTDLP_COOKIES_FILE") or "").strip()
+        or (os.getenv("YTDLP_COOKIES_FROM_BROWSER") or "").strip()
+    )
+
+
+def _ytdlp_cookies_file_path() -> Path | None:
+    raw = (os.getenv("YTDLP_COOKIES_FILE") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent / path
+    return path
+
+
+def _ytdlp_cookie_args() -> list[str]:
+    """Pass the operator's own YouTube cookies to yt-dlp (bot-check workaround).
+
+    `YTDLP_COOKIES_FILE` wins over `YTDLP_COOKIES_FROM_BROWSER` so a Netscape
+    cookies.txt can be used even if the browser var is still set (Edge/Chrome
+    DPAPI often fails from Task Scheduler / Cursor; yt-dlp #10927). Cookies
+    stay local — never commit a cookies.txt.
+    """
+    cookie_file = _ytdlp_cookies_file_path()
+    if cookie_file is not None:
+        if not cookie_file.is_file():
+            raise SummarizerError(
+                f"YTDLP_COOKIES_FILE is set but not found: {cookie_file}. "
+                "Export cookies locally; never commit cookies.txt."
+            )
+        return ["--cookies", str(cookie_file)]
+    browser = (os.getenv("YTDLP_COOKIES_FROM_BROWSER") or "").strip()
+    if browser:
+        return ["--cookies-from-browser", browser]
+    return []
+
+
+def _ytdlp_sleep_args() -> list[str]:
+    raw = (os.getenv("YTDLP_SLEEP_REQUESTS") or "").strip()
+    if not raw:
+        return []
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return []
+    if seconds <= 0:
+        return []
+    return ["--sleep-requests", raw]
+
+
+def _ytdlp_auth_args() -> list[str]:
+    """Cookie + optional pacing flags prepended to every yt-dlp invocation."""
+    global _YTDLP_AUTH_LOGGED
+    args = [*_ytdlp_cookie_args(), *_ytdlp_sleep_args()]
+    if args and not _YTDLP_AUTH_LOGGED:
+        _YTDLP_AUTH_LOGGED = True
+        if "--cookies" in args:
+            log(f"yt-dlp using --cookies {args[args.index('--cookies') + 1]}")
+        elif "--cookies-from-browser" in args:
+            browser = args[args.index("--cookies-from-browser") + 1]
+            log(f"yt-dlp using --cookies-from-browser {browser}")
+        if "--sleep-requests" in args:
+            log(f"yt-dlp --sleep-requests {args[args.index('--sleep-requests') + 1]}s")
+    return args
+
+
+def _annotate_ytdlp_error(err: str) -> str:
+    blob = (err or "").lower()
+    if "failed to decrypt with dpapi" in blob or (
+        "dpapi" in blob and "decrypt" in blob
+    ):
+        return (err or "") + (
+            "\nChrome/Edge cookie DB is DPAPI-encrypted; Cursor/Task Scheduler "
+            "often cannot unwrap it. Export Netscape cookies.txt locally, set "
+            "YTDLP_COOKIES_FILE=cookies.txt, and comment out "
+            "YTDLP_COOKIES_FROM_BROWSER (file wins if both are set). "
+            "See docs/OPERATIONS.md."
+        )
+    if "sign in to confirm" not in blob and "not a bot" not in blob:
+        return err
+    if _ytdlp_cookies_configured():
+        hint = (
+            "\nCookies were passed but YouTube still treated this IP as a bot. "
+            "Use a browser that is logged into YouTube, close it first on Windows "
+            "(Chrome locks the cookie DB), prefer YTDLP_COOKIES_FILE=cookies.txt "
+            "over Edge/Chrome --cookies-from-browser (DPAPI), update yt-dlp "
+            "(`python -m yt_dlp -U`), or set YTDLP_SLEEP_REQUESTS=1."
+        )
+    else:
+        hint = (
+            "\nSet YTDLP_COOKIES_FILE=cookies.txt (recommended on Windows; avoids "
+            "DPAPI) or YTDLP_COOKIES_FROM_BROWSER=firefox (or edge/chrome from an "
+            "interactive session) in .env. See env.example and docs/OPERATIONS.md."
+        )
+    return (err or "") + hint
+
+
 def _run_yt_dlp(args: list[str]) -> subprocess.CompletedProcess[str]:
-    cmd = [sys.executable, "-m", "yt_dlp", *args]
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    cmd = [sys.executable, "-m", "yt_dlp", *_ytdlp_auth_args(), *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        proc.stderr = _annotate_ytdlp_error(proc.stderr or "")
+    return proc
 
 
 def _parse_duration_seconds(raw: str) -> int | None:
@@ -1873,17 +2009,15 @@ def whisper_provider_names() -> list[str]:
 def download_audio(video_id: str, workdir: Path) -> Path:
     """Download bestaudio as a compact mono 16kHz mp3 via yt-dlp (+ffmpeg)."""
     out_tmpl = str(workdir / "audio.%(ext)s")
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
+    log("Downloading audio with yt-dlp ...")
+    proc = _run_yt_dlp([
         "-f", "bestaudio",
         "-x", "--audio-format", "mp3",
         "--postprocessor-args", "ffmpeg:-ac 1 -ar 16000 -b:a 48k",
         "--no-playlist",
         "-o", out_tmpl,
         f"https://www.youtube.com/watch?v={video_id}",
-    ]
-    log("Downloading audio with yt-dlp ...")
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    ])
     if proc.returncode != 0:
         err = proc.stderr[-600:] if proc.stderr else ""
         if _is_ytdlp_rate_limit(err):
@@ -2304,7 +2438,13 @@ def _reduce_partials(
             )
         return chat(
             FINAL_SYSTEM,
-            reduce_user(title, author, n_bullets, combined),
+            reduce_user(
+                title,
+                author,
+                n_bullets,
+                combined,
+                transcript_words=len((transcript or "").split()),
+            ),
             model,
             max_tokens=SUMMARY_MAX_TOKENS,
         )
@@ -2605,6 +2745,10 @@ def _digest_channel_dirs(save_root: Path, channel_urls: list[str] | None) -> lis
         if str(path) not in seen:
             matched.append(path)
             seen.add(str(path))
+    xdesk = save_root / X_DESK_NAME
+    if xdesk.is_dir() and str(xdesk) not in seen:
+        matched.append(xdesk)
+        seen.add(str(xdesk))
     return matched
 
 
@@ -2655,7 +2799,8 @@ def collect_digest_items(
                 if dt is None or not _in_window(dt, cutoff, used_timestamp=False):
                     continue
             vid = video_id_from_summary_file(path)
-            if not vid:
+            tweets_file = is_tweets_summary_file(path)
+            if not vid and not tweets_file:
                 log(f"Digest skip (no video id): {path}")
                 continue
             try:
@@ -2666,6 +2811,17 @@ def collect_digest_items(
             body = extract_tldr_key_points(raw, origin=path.name)
             if not body:
                 log(f"Digest skip (empty summary body): {path}")
+                continue
+            if tweets_file:
+                items.append({
+                    "channel": X_DESK_NAME,
+                    "title": X_DESK_NAME,
+                    "video_id": "tweets",
+                    "url": "",
+                    "body": body,
+                    "dt": dt,
+                    "path": path,
+                })
                 continue
             items.append({
                 "channel": folder_label or author_from_summary_file(path) or folder.name,
@@ -2693,58 +2849,248 @@ def format_digest_notes(items: list[dict]) -> str:
     return "\n\n====\n\n".join(parts)
 
 
-def synthesize_digest(items: list[dict], model: str) -> str:
-    notes = format_digest_notes(items)
-    source_list = ", ".join(dict.fromkeys(str(it.get("channel") or "").strip() for it in items if it.get("channel")))
-    user_prefix = (
-        f"Today's sources, in order: {source_list}\n\n"
-        "Below are already-written summaries from today's window. Each block carries "
-        "SOURCE, title and URL/ID.\n\n"
-    )
-    words = notes.split()
-    limit = max(500, DIGEST_MAX_WORDS_SINGLE_PASS)
-    if len(words) <= limit:
-        return chat(DIGEST_SYSTEM, user_prefix + notes, model, max_tokens=900)
-
-    chunks: list[list[dict]] = []
-    current: list[dict] = []
-    current_words = 0
+def digest_source_names(items: list[dict]) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
     for it in items:
-        n = len(format_digest_notes([it]).split())
-        if current and current_words + n > limit:
-            chunks.append(current)
-            current = []
-            current_words = 0
-        current.append(it)
-        current_words += n
-    if current:
-        chunks.append(current)
-    log(f"Digest notes are long - map-reduce over {len(chunks)} chunks.")
-    partials = []
-    for i, chunk in enumerate(chunks, 1):
-        chunk_sources = ", ".join(
-            dict.fromkeys(str(it.get("channel") or "").strip() for it in chunk if it.get("channel"))
-        )
-        sys_p = DIGEST_SYSTEM
-        partials.append(
-            chat(
-                sys_p,
-                f"Today's sources, in order: {chunk_sources}\n\n"
-                f"Part {i} of {len(chunks)} of today's notes.\n\n"
-                + format_digest_notes(chunk),
-                model,
-                max_tokens=900,
-            )
-        )
-    combined = "\n\n".join(
-        f"--- Partial {i} ---\n{part}" for i, part in enumerate(partials, 1)
+        name = str(it.get("channel") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def digest_item_extract(body: str) -> str:
+    """TL;DR + bullets + notes from a saved summary. Drops Tags/Entities."""
+    blocks = _summary_blocks((body or "").replace("\r\n", "\n").split("\n"))
+    parts: list[str] = []
+    for kind, lines in blocks:
+        if kind in ("tags", "entities"):
+            continue
+        chunk = "\n".join(lines).strip()
+        if chunk:
+            parts.append(chunk)
+    return "\n\n".join(parts)
+
+
+def _group_digest_items(items: list[dict]) -> list[tuple[str, list[dict]]]:
+    groups: list[tuple[str, list[dict]]] = []
+    index: dict[str, int] = {}
+    for it in items:
+        name = str(it.get("channel") or "").strip() or "Unknown"
+        if name not in index:
+            index[name] = len(groups)
+            groups.append((name, []))
+        groups[index[name]][1].append(it)
+    return groups
+
+
+def assemble_digest_sections(items: list[dict]) -> str:
+    """One ``## source`` section per channel, body copied from on-disk extracts."""
+    sections: list[str] = []
+    for name, group in _group_digest_items(items):
+        blocks = [f"## {name}"]
+        for it in group:
+            title = str(it.get("title") or "").strip()
+            url = str(it.get("url") or "").strip()
+            vid = str(it.get("video_id") or "").strip()
+            if title and title != name:
+                blocks.append(f"**{title}**")
+            if url:
+                blocks.append(url)
+            elif vid and vid != "tweets":
+                blocks.append(f"https://youtu.be/{vid}")
+            extract = digest_item_extract(str(it.get("body") or ""))
+            if extract:
+                blocks.append(extract)
+        sections.append("\n\n".join(blocks))
+    return "\n\n".join(sections)
+
+
+_TRUNC_TAIL = re.compile(
+    r"(?:"
+    r"[,;:]\s*$"
+    r"|[\u2013\u2014-]\s*$"
+    r"|\b(?:and|or|but|the|a|an|of|to|for|with|in|on|at|as|by|from|that|which)\s*$"
+    r")",
+    re.I,
+)
+
+
+def digest_text_looks_truncated(text: str) -> bool:
+    """True when the last content line is cut mid-clause (e.g. ends with 'and')."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return True
+    last = lines[-1]
+    if last.startswith("#"):
+        return True
+    return bool(_TRUNC_TAIL.search(last))
+
+
+def digest_heading_names(text: str) -> list[str]:
+    parsed = _parse_digest_markdown(text or "")
+    return [str(c.get("name") or "") for c in parsed.get("channels") or [] if c.get("name")]
+
+
+def digest_coverage_gaps(text: str, items: list[dict]) -> list[str]:
+    """Why a digest is incomplete relative to the on-disk items it was built from."""
+    blob = text or ""
+    present = set(digest_heading_names(blob))
+    gaps: list[str] = []
+    for name in digest_source_names(items):
+        if name not in present:
+            gaps.append(f"missing source heading {name!r}")
+    for it in items:
+        vid = str(it.get("video_id") or "").strip()
+        title = str(it.get("title") or "").strip()
+        channel = str(it.get("channel") or "").strip()
+        if vid and vid != "tweets" and vid not in blob and title not in blob:
+            gaps.append(f"missing video {vid}")
+        extract = digest_item_extract(str(it.get("body") or ""))
+        probe = ""
+        for line in extract.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            tldr_m = _TLDR_LINE.match(stripped)
+            if tldr_m:
+                probe = (tldr_m.group(1) if tldr_m.lastindex else "").strip()
+                if not probe and ":" in stripped:
+                    probe = stripped.split(":", 1)[-1].strip()
+            elif _BULLET_LINE.match(stripped):
+                probe = stripped.lstrip("-*• ").strip()
+            else:
+                continue
+            probe = probe.strip("*").strip()[:80]
+            if probe and probe not in blob:
+                gaps.append(f"missing extract from {channel or vid or title}")
+            break
+    return gaps
+
+
+def assert_digest_complete(text: str, items: list[dict]) -> None:
+    """Refuse a digest that dropped a source or was cut mid-sentence by the LLM.
+
+    A tail that matches the last on-disk extract is allowed (the source file
+    itself may end mid-sentence). A tail that does not is a synthesis cut.
+    """
+    if not (text or "").strip():
+        raise SummarizerError("digest is empty")
+    gaps = digest_coverage_gaps(text, items)
+    if gaps:
+        raise SummarizerError("digest is incomplete: " + "; ".join(gaps))
+    if not digest_text_looks_truncated(text):
+        return
+    last_extract = digest_item_extract(str((items or [{}])[-1].get("body") or ""))
+    src_lines = [ln.strip() for ln in last_extract.splitlines() if ln.strip()]
+    out_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if src_lines and out_lines and src_lines[-1] == out_lines[-1]:
+        return
+    raise SummarizerError("digest output looks truncated (cut mid-sentence)")
+
+
+def fallback_digest_tldr(items: list[dict]) -> str:
+    """Join first sentences of per-item TL;DRs when the LLM TL;DR is unusable."""
+    sentences: list[str] = []
+    for it in items:
+        extract = digest_item_extract(str(it.get("body") or ""))
+        for line in extract.splitlines():
+            stripped = line.strip()
+            m = _TLDR_LINE.match(stripped)
+            if not m:
+                continue
+            rest = (m.group(1) if m.lastindex else "").strip()
+            if not rest and ":" in stripped:
+                rest = stripped.split(":", 1)[-1].strip()
+            rest = rest.strip("*").strip()
+            if not rest:
+                break
+            cut = re.split(r"(?<=[.!?])\s+", rest, maxsplit=1)[0].strip()
+            if cut:
+                sentences.append(cut)
+            break
+    return " ".join(sentences) if sentences else "See source sections below."
+
+
+def _coerce_tldr_text(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        m = _TLDR_LINE.match(stripped)
+        if not m:
+            continue
+        rest = (m.group(1) if m.lastindex else "").strip().strip("*").strip()
+        if rest:
+            return rest
+        if ":" in stripped:
+            return stripped.split(":", 1)[-1].strip().strip("*").strip()
+    first: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if first:
+                break
+            continue
+        if stripped.startswith("#") or stripped.lower().startswith("source:"):
+            break
+        first.append(stripped)
+    return " ".join(first)
+
+
+def synthesize_digest_tldr(items: list[dict], model: str) -> str:
+    notes: list[str] = []
+    for it in items:
+        name = str(it.get("channel") or "").strip()
+        title = str(it.get("title") or "").strip()
+        extract = digest_item_extract(str(it.get("body") or ""))
+        tldr_lines = [ln.strip() for ln in extract.splitlines() if _TLDR_LINE.match(ln.strip())]
+        bit = "\n".join(tldr_lines) if tldr_lines else extract[:400]
+        notes.append(f"SOURCE: {name}\nTITLE: {title}\n{bit}")
+    packed = "\n\n".join(notes)
+    user = (
+        f"Today's sources, in order: {', '.join(digest_source_names(items))}\n\n"
+        "Write one TL;DR covering the themes below. Do not invent facts.\n\n"
+        + packed
     )
-    return chat(
-        DIGEST_SYSTEM,
-        DIGEST_MAP_USER_PREFIX + combined,
-        model,
-        max_tokens=900,
+    for attempt in range(2):
+        try:
+            raw = chat(DIGEST_SYSTEM, user, model, max_tokens=DIGEST_MAX_TOKENS)
+        except (SummarizerError, LlmError) as e:
+            log(f"Digest TL;DR LLM failed ({e}); using on-disk TL;DRs.")
+            return fallback_digest_tldr(items)
+        text = _coerce_tldr_text(raw)
+        if text and not digest_text_looks_truncated(text):
+            return text
+        log(f"Digest TL;DR attempt {attempt + 1} empty or truncated; retrying.")
+    log("Digest TL;DR still truncated after retry; using on-disk TL;DRs.")
+    return fallback_digest_tldr(items)
+
+
+def synthesize_digest(items: list[dict], model: str) -> str:
+    """Stitch on-disk extracts so a 2B cannot omit a source or hit num_predict.
+
+    Earlier this function asked the LLM to rewrite every note with max_tokens=900.
+    Notes for a 5-source day were under DIGEST_MAX_WORDS_SINGLE_PASS (3500), so
+    map-reduce never ran. Ollama then silently stopped at num_predict mid-bullet
+    and the truncated file was written as success.
+    """
+    if not items:
+        raise SummarizerError("digest has no on-disk summaries")
+    log(
+        f"Assembling digest from {len(items)} on-disk extract(s) "
+        f"({len(digest_source_names(items))} source(s)); LLM writes TL;DR only."
     )
+    sections = assemble_digest_sections(items)
+    tldr = synthesize_digest_tldr(items, model)
+    if tldr.lower().startswith("tl;dr"):
+        body = f"{tldr.strip()}\n\n{sections}"
+    else:
+        body = f"TL;DR: {tldr.strip()}\n\n{sections}"
+    assert_digest_complete(body, items)
+    return body
 
 
 _DIGEST_TITLE_HEADING = re.compile(
@@ -2757,6 +3103,47 @@ _INLINE_BOLD = re.compile(r"(\*\*[^*]+\*\*)")
 _TOPIC_LEAD = re.compile(r"^\*\*(.+?)\*\*\s*(.*)$")
 _BULLET_LINE = re.compile(r"^[-*•]\s+(.*)$")
 _HR_LINE = re.compile(r"^(-{3,}|\*{3,}|_{3,})$")
+_SOURCE_SECTION_LINE = re.compile(
+    r"^\*{0,2}\s*SOURCE\s*:\s*\*{0,2}\s*(.+?)\s*\*{0,2}\s*$",
+    re.I,
+)
+_MD_ATX_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+
+
+def normalize_digest_source_headings(text: str) -> str:
+    """Turn ``SOURCE: Foo`` / ``**SOURCE:** Foo`` lines into ``## Foo``.
+
+    Existing ``## `` headings are left unchanged. Does not invent sources.
+    """
+    if not text:
+        return text
+    out: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if _MD_ATX_HEADING.match(stripped):
+            out.append(line)
+            continue
+        m = _SOURCE_SECTION_LINE.match(stripped)
+        if m:
+            name = m.group(1).strip().strip("*").strip()
+            if name:
+                out.append(f"## {name}")
+                continue
+        out.append(line)
+    result = "\n".join(out)
+    if text.endswith("\n"):
+        result += "\n"
+    return result
+
+
+def _source_section_name(text: str) -> str | None:
+    if not text or not str(text).strip():
+        return None
+    m = _SOURCE_SECTION_LINE.match(str(text).strip())
+    if not m:
+        return None
+    name = m.group(1).strip().strip("*").strip()
+    return name or None
 
 _NAVY_HEX = "1B365D"
 _EXEC_FILL = "F0F4F8"
@@ -2779,6 +3166,7 @@ def _ymd_dash(ymd: str) -> str:
 
 def _parse_digest_markdown(text: str, source_name: str | None = None) -> dict:
     """Split digest markdown into date, TL;DR, and per-channel blocks. Facts unchanged."""
+    text = normalize_digest_source_headings(text or "")
     ymd = _ymd_from_digest_name(source_name or "")
     channels: list[dict] = []
     tldr_parts: list[str] = []
@@ -2812,9 +3200,12 @@ def _parse_digest_markdown(text: str, source_name: str | None = None) -> dict:
         if not stripped:
             flush_bullets()
             continue
-        heading_m = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        heading_m = _MD_ATX_HEADING.match(stripped)
         if heading_m:
             title = heading_m.group(2).strip()
+            sourced = _source_section_name(title)
+            if sourced:
+                title = sourced
             date_in_title = re.search(r"(\d{4})-(\d{2})-(\d{2})", title)
             if date_in_title and not ymd:
                 ymd = "".join(date_in_title.groups())
@@ -2826,6 +3217,10 @@ def _parse_digest_markdown(text: str, source_name: str | None = None) -> dict:
             if current_name is None and not in_tldr:
                 continue
             start_channel(title)
+            continue
+        sourced = _source_section_name(stripped)
+        if sourced:
+            start_channel(sourced)
             continue
         if _HR_LINE.match(stripped):
             flush_bullets()
@@ -3072,9 +3467,14 @@ def write_digest_docx(text: str, path: Path, *, source_name: str | None = None) 
     white = RGBColor(0xFF, 0xFF, 0xFF)
     body_color = RGBColor(0x22, 0x22, 0x22)
     muted = RGBColor(0x5B, 0x65, 0x70)
+    text = normalize_digest_source_headings(text)
     parsed = _parse_digest_markdown(text, source_name)
     channels = parsed["channels"]
     channel_names = [c["name"] for c in channels]
+    if channel_names:
+        log(f"Digest sections ({len(channel_names)}): {', '.join(channel_names)}")
+    else:
+        log("Warning: no ## / SOURCE: sections found in digest markdown")
 
     doc = Document()
     body_el = doc.element.body
@@ -3263,6 +3663,319 @@ def write_digest_docx(text: str, path: Path, *, source_name: str | None = None) 
     return path
 
 
+_YAML_FRONTMATTER = re.compile(r"^---\s*\n.*?\n---\s*\n", re.S)
+_BRIEF_TAG_LINE = re.compile(r"^#[A-Za-z][\w/-]*(?:\s+#[A-Za-z][\w/-]*)*$")
+
+
+def _strip_yaml_frontmatter(text: str) -> str:
+    if not text:
+        return text
+    m = _YAML_FRONTMATTER.match(text)
+    return text[m.end() :] if m else text
+
+
+def _parse_brief_markdown(text: str) -> dict:
+    """Split analyst-brief markdown into date, BLUF bullets, and desk sections."""
+    body = _strip_yaml_frontmatter(text or "")
+    date_iso = None
+    title = "Analyst Brief"
+    bluf: list[str] = []
+    sections: list[dict] = []
+    current: dict | None = None
+    bullet_buf: list[str] = []
+    in_bluf = False
+
+    def flush_bullets() -> None:
+        nonlocal bullet_buf
+        if not bullet_buf:
+            return
+        if current is not None:
+            current["blocks"].append({"type": "ul", "items": list(bullet_buf)})
+        bullet_buf = []
+
+    def start_section(name: str) -> None:
+        nonlocal current, in_bluf
+        flush_bullets()
+        if current is not None:
+            sections.append(current)
+        current = {"name": name, "blocks": []}
+        in_bluf = False
+
+    for raw in body.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            flush_bullets()
+            continue
+        heading_m = _MD_ATX_HEADING.match(stripped)
+        if heading_m:
+            flush_bullets()
+            level = len(heading_m.group(1))
+            heading = heading_m.group(2).strip()
+            date_m = re.search(r"(\d{4}-\d{2}-\d{2})", heading)
+            if date_m and not date_iso:
+                date_iso = date_m.group(1)
+            if level == 1:
+                title = heading or title
+                in_bluf = False
+                continue
+            if level == 2:
+                if re.match(r"bottom line up front\b", heading, re.I):
+                    if current is not None:
+                        sections.append(current)
+                    current = None
+                    in_bluf = True
+                    continue
+                start_section(heading)
+                continue
+            in_bluf = False
+            if current is None:
+                start_section(heading)
+            else:
+                current["blocks"].append({"type": "h3", "text": heading})
+            continue
+        bullet_m = _BULLET_LINE.match(stripped)
+        if bullet_m:
+            item = bullet_m.group(1).strip()
+            if in_bluf:
+                bluf.append(item)
+            else:
+                bullet_buf.append(item)
+            continue
+        flush_bullets()
+        if in_bluf:
+            bluf.append(stripped)
+            continue
+        if current is None:
+            continue
+        if _BRIEF_TAG_LINE.match(stripped):
+            current["blocks"].append({"type": "tags", "text": stripped})
+        else:
+            current["blocks"].append({"type": "p", "text": stripped})
+
+    flush_bullets()
+    if current is not None:
+        sections.append(current)
+    if not date_iso:
+        date_iso = as_ist(datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+    ymd = date_iso.replace("-", "")
+    return {
+        "title": title,
+        "date_iso": date_iso,
+        "ymd": ymd,
+        "date_label": _format_debrief_date(ymd) if len(ymd) == 8 and ymd.isdigit() else date_iso,
+        "bluf": bluf,
+        "sections": sections,
+    }
+
+
+def write_brief_docx(text: str, path: Path) -> Path:
+    """Render analyst-brief markdown as Word, reusing digest docx helpers."""
+    d = _require_docx()
+    Document = d["Document"]
+    WD_ALIGN_PARAGRAPH = d["WD_ALIGN_PARAGRAPH"]
+    WD_LINE_SPACING = d["WD_LINE_SPACING"]
+    WD_TAB_ALIGNMENT = d["WD_TAB_ALIGNMENT"]
+    OxmlElement = d["OxmlElement"]
+    qn = d["qn"]
+    Inches = d["Inches"]
+    Pt = d["Pt"]
+    RGBColor = d["RGBColor"]
+
+    navy = RGBColor(0x1B, 0x36, 0x5D)
+    white = RGBColor(0xFF, 0xFF, 0xFF)
+    body_color = RGBColor(0x22, 0x22, 0x22)
+    muted = RGBColor(0x5B, 0x65, 0x70)
+    parsed = _parse_brief_markdown(text)
+
+    doc = Document()
+    body_el = doc.element.body
+    for child in list(body_el):
+        if child.tag != qn("w:sectPr"):
+            body_el.remove(child)
+
+    section = doc.sections[0]
+    section.top_margin = Inches(0.7)
+    section.bottom_margin = Inches(0.75)
+    section.left_margin = Inches(0.85)
+    section.right_margin = Inches(0.85)
+
+    normal = doc.styles["Normal"]
+    _docx_style_font(normal, "Calibri", 11, color=body_color, qn=qn, OxmlElement=OxmlElement, Pt=Pt)
+    nf = normal.paragraph_format
+    nf.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+    nf.line_spacing = 1.12
+    nf.space_before = Pt(0)
+    nf.space_after = Pt(8)
+
+    h2 = doc.styles["Heading 2"]
+    _docx_style_font(h2, "Calibri", 14, bold=True, color=navy, qn=qn, OxmlElement=OxmlElement, Pt=Pt)
+    h2f = h2.paragraph_format
+    h2f.space_before = Pt(4)
+    h2f.space_after = Pt(4)
+    h2f.line_spacing = 1.08
+
+    try:
+        h3 = doc.styles["Heading 3"]
+        _docx_style_font(h3, "Calibri", 12, bold=True, color=navy, qn=qn, OxmlElement=OxmlElement, Pt=Pt)
+        h3f = h3.paragraph_format
+        h3f.space_before = Pt(8)
+        h3f.space_after = Pt(2)
+        h3f.line_spacing = 1.08
+    except KeyError:
+        pass
+
+    try:
+        lb = doc.styles["List Bullet"]
+        _docx_style_font(lb, "Calibri", 11, color=body_color, qn=qn, OxmlElement=OxmlElement, Pt=Pt)
+        lbf = lb.paragraph_format
+        lbf.left_indent = Inches(0.4)
+        lbf.first_line_indent = Inches(-0.2)
+        lbf.space_after = Pt(4)
+        lbf.space_before = Pt(0)
+        lbf.line_spacing = 1.12
+    except KeyError:
+        pass
+
+    kw = dict(qn=qn, OxmlElement=OxmlElement)
+
+    header = doc.add_table(rows=1, cols=1)
+    _docx_table_full_width(header, **kw)
+    hcell = header.cell(0, 0)
+    _docx_shade_cell(hcell, _NAVY_HEX, **kw)
+    _docx_cell_margins(hcell, top=140, bottom=140, left=160, right=160, **kw)
+    _docx_cell_borders(hcell, {}, **kw)
+    hp = hcell.paragraphs[0]
+    hp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    hp.paragraph_format.space_before = Pt(0)
+    hp.paragraph_format.space_after = Pt(2)
+    hp.paragraph_format.line_spacing = 1.08
+    kicker = hp.add_run("ANALYST BRIEF")
+    _docx_set_run_font(kicker, "Calibri", 16, bold=True, color=white, **kw)
+    _docx_run_spacing(kicker, 80, **kw)
+    date_p = hcell.add_paragraph()
+    date_p.paragraph_format.space_before = Pt(0)
+    date_p.paragraph_format.space_after = Pt(0)
+    date_p.paragraph_format.line_spacing = 1.08
+    date_run = date_p.add_run(f"{parsed['date_label']}  ·  IST")
+    _docx_set_run_font(date_run, "Calibri", 11, bold=False, color=white, **kw)
+
+    exec_tbl = doc.add_table(rows=1, cols=1)
+    _docx_table_full_width(exec_tbl, **kw)
+    ecell = exec_tbl.cell(0, 0)
+    _docx_shade_cell(ecell, _EXEC_FILL, **kw)
+    _docx_cell_margins(ecell, top=100, bottom=120, left=140, right=140, **kw)
+    _docx_cell_borders(
+        ecell,
+        {"left": ("single", 18, _NAVY_HEX)},
+        **kw,
+    )
+    label_p = ecell.paragraphs[0]
+    label_p.paragraph_format.space_before = Pt(0)
+    label_p.paragraph_format.space_after = Pt(4)
+    label_p.paragraph_format.line_spacing = 1.08
+    label_run = label_p.add_run("BOTTOM LINE UP FRONT")
+    _docx_set_run_font(label_run, "Calibri", 10, bold=True, color=navy, **kw)
+    _docx_run_spacing(label_run, 60, **kw)
+    bluf = parsed["bluf"] or ["No high-signal items parsed from today's digest."]
+    for i, line in enumerate(bluf):
+        bp = ecell.add_paragraph()
+        bp.paragraph_format.space_before = Pt(0)
+        bp.paragraph_format.space_after = Pt(2 if i < len(bluf) - 1 else 0)
+        bp.paragraph_format.line_spacing = 1.12
+        _docx_add_markup_runs(
+            bp,
+            f"• {line}",
+            font="Calibri",
+            size_pt=11,
+            color=body_color,
+            **kw,
+        )
+
+    spacer = doc.add_paragraph()
+    spacer.paragraph_format.space_before = Pt(14)
+    spacer.paragraph_format.space_after = Pt(2)
+    spacer.paragraph_format.line_spacing = 1.0
+    sec_run = spacer.add_run("DESK NOTES")
+    _docx_set_run_font(sec_run, "Calibri", 9, bold=True, color=muted, **kw)
+    _docx_run_spacing(sec_run, 80, **kw)
+
+    for i, sec in enumerate(parsed["sections"]):
+        heading = doc.add_heading(sec["name"], level=2)
+        heading.paragraph_format.space_before = Pt(10 if i else 4)
+        heading.paragraph_format.space_after = Pt(2)
+        _docx_para_bottom_border(heading, _RULE_HEX, "8", **kw)
+
+        for block in sec["blocks"]:
+            if block["type"] == "h3":
+                h = doc.add_heading(block.get("text", ""), level=3)
+                h.paragraph_format.space_before = Pt(8)
+                h.paragraph_format.space_after = Pt(2)
+                continue
+            if block["type"] == "ul":
+                for item in block["items"]:
+                    bp = doc.add_paragraph(style="List Bullet")
+                    bp.paragraph_format.left_indent = Inches(0.4)
+                    bp.paragraph_format.first_line_indent = Inches(-0.2)
+                    bp.paragraph_format.space_after = Pt(4)
+                    bp.paragraph_format.line_spacing = 1.12
+                    _docx_add_markup_runs(
+                        bp,
+                        item,
+                        font="Calibri",
+                        size_pt=11,
+                        color=body_color,
+                        **kw,
+                    )
+                continue
+            if block["type"] == "tags":
+                tag_p = doc.add_paragraph()
+                tag_p.paragraph_format.space_before = Pt(0)
+                tag_p.paragraph_format.space_after = Pt(8)
+                tag_p.paragraph_format.line_spacing = 1.08
+                tag_run = tag_p.add_run(block.get("text", ""))
+                _docx_set_run_font(tag_run, "Calibri", 9, color=muted, **kw)
+                continue
+            para = doc.add_paragraph()
+            para.paragraph_format.space_after = Pt(8)
+            para.paragraph_format.line_spacing = 1.12
+            _docx_add_markup_runs(
+                para,
+                block.get("text", ""),
+                font="Calibri",
+                size_pt=11,
+                color=body_color,
+                **kw,
+            )
+
+        if i < len(parsed["sections"]) - 1:
+            rule = doc.add_paragraph()
+            rule.paragraph_format.space_before = Pt(6)
+            rule.paragraph_format.space_after = Pt(4)
+            _docx_para_bottom_border(rule, _RULE_HEX, "12", **kw)
+
+    footer = section.footer
+    footer.is_linked_to_previous = False
+    fp = footer.paragraphs[0]
+    fp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    content_width = section.page_width - section.left_margin - section.right_margin
+    fp.paragraph_format.tab_stops.add_tab_stop(content_width, WD_TAB_ALIGNMENT.RIGHT)
+    foot_run = fp.add_run("Source: CR_workflow analyst brief · not for redistribution")
+    _docx_set_run_font(foot_run, "Calibri", 8, color=muted, **kw)
+    tab_run = fp.add_run("\t")
+    _docx_set_run_font(tab_run, "Calibri", 8, color=muted, **kw)
+    page_label = fp.add_run("p. ")
+    _docx_set_run_font(page_label, "Calibri", 8, color=muted, **kw)
+    _docx_add_page_field(fp, **kw)
+
+    doc.core_properties.title = parsed["title"] or f"Analyst Brief {parsed['date_label']}"
+    doc.core_properties.subject = "Daily analyst brief"
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(path))
+    return path
+
+
 def find_latest_digest_md(save_root: Path) -> Path:
     files = [p for p in save_root.glob("digest_*.md") if p.is_file()]
     if not files:
@@ -3290,7 +4003,7 @@ def rebuild_digest_docx_from_md(args: argparse.Namespace) -> Path:
             else:
                 raise SummarizerError(f"Digest markdown not found: {spec}")
     log(f"Rebuilding Word digest from {md_path} (no re-summarization)")
-    text = md_path.read_text(encoding="utf-8")
+    text = normalize_digest_source_headings(md_path.read_text(encoding="utf-8"))
     docx_path = md_path.with_suffix(".docx")
     if docx_path.exists():
         log(f"Overwriting existing {docx_path.name}")
@@ -3332,7 +4045,12 @@ def build_and_deliver_digest(
         ymd, ymd_dash = digest_stamps_for(content_day)
     else:
         ymd, ymd_dash = digest_today_stamps()
-    text = f"# Daily digest {ymd_dash}\n\n{body.strip()}\n"
+    text = normalize_digest_source_headings(f"# Daily digest {ymd_dash}\n\n{body.strip()}\n")
+    try:
+        assert_digest_complete(text, items)
+    except SummarizerError:
+        log("ERROR: digest incomplete; not writing a partial file")
+        raise
     save_root.mkdir(parents=True, exist_ok=True)
     md_path = save_root / f"digest_{ymd}.md"
     docx_path = save_root / f"digest_{ymd}.docx"
