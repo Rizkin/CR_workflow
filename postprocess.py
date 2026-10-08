@@ -34,6 +34,21 @@ _PROMO_BULLET = re.compile(
 _NUM_TOKEN = re.compile(r"[\d][\d,.\%]*")
 _MD_BOLD = re.compile(r"\*\*")
 _MD_H = re.compile(r"^#{1,6}\s+", re.M)
+_PROPER_NAME = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").lower())
+
+
+def ungrounded_names(claim: str, source: str) -> list[str]:
+    """Multi-word names in `claim` that do not appear in `source`."""
+    src = _compact(source)
+    missing: list[str] = []
+    for name in _PROPER_NAME.findall(claim or ""):
+        if _compact(name) not in src:
+            missing.append(name)
+    return missing
 
 
 LogFn = Callable[[str], None]
@@ -211,6 +226,10 @@ def repair_summary(
         if _PROMO_BULLET.search(b):
             _log(f"dropped promo bullet: {b[:120]}", log)
             continue
+        missing = ungrounded_names(b, source_text)
+        if missing:
+            _log(f"dropped bullet with name(s) not in source {missing}: {b[:160]}", log)
+            continue
         kept.append(b)
     bullets = kept
 
@@ -258,7 +277,14 @@ def repair_summary(
             provenanced.append(b)
     bullets = provenanced
 
-    tldr = " ".join(p for p in tldr_parts if p).strip() or "[unclear]"
+    tldr_raw = " ".join(p for p in tldr_parts if p).strip()
+    tldr_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", tldr_raw) if s.strip()]
+    grounded_tldr = [s for s in tldr_sentences if not ungrounded_names(s, source_text)]
+    for s in tldr_sentences:
+        missing = ungrounded_names(s, source_text)
+        if missing:
+            _log(f"dropped TL;DR sentence with name(s) not in source {missing}: {s[:160]}", log)
+    tldr = " ".join(grounded_tldr).strip() or "[unclear]"
     if not bullets:
         bullets = ["- [unclear]"]
     tag_line = ", ".join(tags) if tags else "none"
