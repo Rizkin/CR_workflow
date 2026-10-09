@@ -53,7 +53,7 @@ The 7:00 a.m. job lists `channels.txt` with yt-dlp. YouTube may reject a logged-
 
 - Firefox + `YTDLP_COOKIES_FROM_BROWSER=firefox` (often no DPAPI).
 - If you insist on `--cookies-from-browser`, run `--once` from an interactive PowerShell as the same Windows user who is signed into Edge (here: `rizwa`), with Edge closed.
-- Update yt-dlp (`.\.venv\Scripts\python.exe -m yt_dlp -U`); Chromium cookie encryption keeps changing. Optionally `YTDLP_SLEEP_REQUESTS=1` if it still bot-checks.
+- Update yt-dlp (`.\.venv\Scripts\python.exe -m yt_dlp -U`); Chromium cookie encryption keeps changing. Unset `YTDLP_SLEEP_REQUESTS` already waits 5s between yt-dlp HTTP calls; raise it if a longer `channels.txt` still bot-checks.
 
 ## GPU phases (RTX 3050 4GB)
 
@@ -172,7 +172,8 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 - `YTDLP_COOKIES_FILE` — **recommended.** Local Netscape `cookies.txt` (gitignored; never commit). Wins over the browser var so 7:00 a.m. never decrypts Chromium cookies.
 - `YTDLP_COOKIES_FROM_BROWSER` — `firefox` (often no DPAPI), or `edge` / `chrome` only from an interactive session as the same user. Close the browser first. Task Scheduler / Cursor often hit `Failed to decrypt with DPAPI`.
-- `YTDLP_SLEEP_REQUESTS` — optional seconds between yt-dlp HTTP requests (e.g. `1`) if cookies still get bot-checked.
+- `YTDLP_SLEEP_REQUESTS` — seconds yt-dlp waits between its own HTTP requests. Unset uses **5**. Set `0` to disable.
+- `YTDLP_DATE_BATCH_DELAY_SECONDS` — pause before each upload-date batch (10 videos). Unset uses **5**. Set `0` to disable. Sits on top of `CHANNEL_DELAY_SECONDS` between sources.
 
 **Optional tuning (see `env.example`)**
 

@@ -35,7 +35,7 @@ class CookieArgsTests(unittest.TestCase):
             os.environ.pop("YTDLP_COOKIES_FILE", None)
             os.environ.pop("YTDLP_SLEEP_REQUESTS", None)
             self.assertEqual(yts._ytdlp_cookie_args(), [])
-            self.assertEqual(yts._ytdlp_sleep_args(), [])
+            self.assertEqual(yts._ytdlp_sleep_args(), ["--sleep-requests", "5"])
             self.assertFalse(yts._ytdlp_cookies_configured())
 
     def test_browser_edge(self) -> None:
@@ -93,6 +93,41 @@ class CookieArgsTests(unittest.TestCase):
             self.assertEqual(yts._ytdlp_sleep_args(), [])
         with patch.dict(os.environ, {"YTDLP_SLEEP_REQUESTS": "nope"}, clear=False):
             self.assertEqual(yts._ytdlp_sleep_args(), [])
+
+    def test_date_batches_pause_before_each_fetch(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"]
+        now = datetime.now(timezone.utc)
+        sleeps: list[float] = []
+
+        def fake_meta(batch: list[str]) -> dict:
+            return {
+                vid: {
+                    "dt": now,
+                    "used_timestamp": True,
+                    "title": vid,
+                    "live_status": "none",
+                    "duration": 60,
+                }
+                for vid in batch
+            }
+
+        with patch.object(yts, "CHANNEL_DATE_BATCH", 2), patch.object(
+            yts, "YTDLP_DATE_BATCH_DELAY_SECONDS", 5.0
+        ), patch.object(yts, "_fetch_upload_meta", side_effect=fake_meta), patch.object(
+            yts.time, "sleep", side_effect=lambda s: sleeps.append(s)
+        ):
+            matched = yts._match_videos_in_window(
+                ids,
+                {i: i for i in ids},
+                2,
+                None,
+                now - timedelta(days=2),
+                newest_first=True,
+            )
+        self.assertEqual(sleeps, [5.0, 5.0])
+        self.assertEqual(len(matched), 4)
 
 
 class RunYtDlpWiresCookiesTests(unittest.TestCase):

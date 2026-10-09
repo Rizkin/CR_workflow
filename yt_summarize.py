@@ -392,6 +392,11 @@ CHANNEL_INSPECT_LIMIT = max(1, _env_int("CHANNEL_INSPECT_LIMIT", 40))
 # 15s default: a 14-video morning batch at 4s was enough to trip timedtext 429 / IpBlocked.
 REQUEST_DELAY_SECONDS = max(0.0, _env_float("REQUEST_DELAY_SECONDS", 15.0))
 CHANNEL_DELAY_SECONDS = max(0.0, _env_float("CHANNEL_DELAY_SECONDS", 10.0))
+# Pause before each upload-date batch so a longer channels.txt does not
+# fire the next yt-dlp process immediately after the previous one.
+YTDLP_DATE_BATCH_DELAY_SECONDS = max(0.0, _env_float("YTDLP_DATE_BATCH_DELAY_SECONDS", 5.0))
+# Seconds yt-dlp waits between its own HTTP requests when YTDLP_SLEEP_REQUESTS is unset.
+YTDLP_SLEEP_REQUESTS_DEFAULT = 5.0
 # Sleep before each caption API in a channel batch. Unset → same as REQUEST_DELAY_SECONDS.
 CAPTION_DELAY_SECONDS = max(
     0.0,
@@ -701,16 +706,19 @@ def _ytdlp_cookie_args() -> list[str]:
 
 
 def _ytdlp_sleep_args() -> list[str]:
+    """`--sleep-requests` for every yt-dlp call. Unset uses a few seconds; 0 disables."""
     raw = (os.getenv("YTDLP_SLEEP_REQUESTS") or "").strip()
     if not raw:
-        return []
-    try:
-        seconds = float(raw)
-    except ValueError:
-        return []
+        seconds = YTDLP_SLEEP_REQUESTS_DEFAULT
+    else:
+        try:
+            seconds = float(raw)
+        except ValueError:
+            return []
     if seconds <= 0:
         return []
-    return ["--sleep-requests", raw]
+    text = str(int(seconds)) if seconds == int(seconds) else str(seconds)
+    return ["--sleep-requests", text]
 
 
 def _ytdlp_auth_args() -> list[str]:
@@ -749,7 +757,8 @@ def _annotate_ytdlp_error(err: str) -> str:
             "Use a browser that is logged into YouTube, close it first on Windows "
             "(Chrome locks the cookie DB), prefer YTDLP_COOKIES_FILE=cookies.txt "
             "over Edge/Chrome --cookies-from-browser (DPAPI), update yt-dlp "
-            "(`python -m yt_dlp -U`), or set YTDLP_SLEEP_REQUESTS=1."
+            "(`python -m yt_dlp -U`), or raise YTDLP_SLEEP_REQUESTS "
+            "(default 5) and YTDLP_DATE_BATCH_DELAY_SECONDS (default 5)."
         )
     else:
         hint = (
@@ -980,6 +989,12 @@ def _match_videos_in_window(
         if past_cutoff:
             break
         batch = ids[i:i + CHANNEL_DATE_BATCH]
+        if YTDLP_DATE_BATCH_DELAY_SECONDS > 0:
+            log(
+                f"Waiting {YTDLP_DATE_BATCH_DELAY_SECONDS:g}s before upload-date fetch "
+                f"({i + 1}-{i + len(batch)} of {len(ids)}) ..."
+            )
+            time.sleep(YTDLP_DATE_BATCH_DELAY_SECONDS)
         log(f"Fetching upload dates for {len(batch)} video(s) "
             f"({i + 1}-{i + len(batch)} of {len(ids)} listed) ...")
         meta = _fetch_upload_meta(batch)
