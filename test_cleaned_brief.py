@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
+from docx.shared import Inches
 
 import cleaned_brief as cb
 
@@ -184,6 +186,29 @@ class RenderTests(unittest.TestCase):
             doc = Document(str(path))
             rels = [rel.reltype for rel in doc.part.rels.values()]
             self.assertTrue(any("image" in rel for rel in rels))
+            # Thumbnail sits in its own column beside the key facts, not full width.
+            thumbs = [shape for shape in doc.inline_shapes]
+            self.assertEqual(len(thumbs), 1)
+            self.assertLessEqual(thumbs[0].width, Inches(cb.THUMB_IN) + 1)
+            beside = [t for t in doc.tables if len(t.columns) == 2 and "KEY FACTS" in t.cell(0, 0).text]
+            self.assertEqual(len(beside), 1)
+
+    def test_thumbnail_shrinks_large_png_to_jpeg(self) -> None:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (1024, 1024), (10, 120, 200)).save(buf, format="PNG")
+        thumb = cb._thumbnail(buf.getvalue())
+        with Image.open(io.BytesIO(thumb)) as img:
+            self.assertEqual(img.format, "JPEG")
+            self.assertLessEqual(max(img.size), cb.THUMB_PX)
+        self.assertEqual(cb._thumbnail(b"not an image"), b"not an image")
+
+    def test_source_colors_are_stable_per_section(self) -> None:
+        items = [{"source": "A"}, {"source": "B"}, {"source": "A"}]
+        colors = cb.source_colors(items)
+        self.assertEqual(list(colors), ["A", "B"])
+        self.assertNotEqual(colors["A"], colors["B"])
 
     def test_digest_keeps_every_video_and_does_not_call_the_model(self) -> None:
         captured: dict = {}
@@ -442,9 +467,13 @@ class ForgeClientTests(unittest.TestCase):
     def test_ensure_forge_running_warns_when_bat_missing(self) -> None:
         import forge_client as fc
 
+        # Both paths missing: the fallback must not find (and launch) a real install.
         with patch.object(fc, "forge_probe", return_value="down"):
             with patch.object(fc, "FORGE_BAT", r"D:\missing\webui-user.bat"):
-                status = fc.ensure_forge_running()
+                with patch.object(fc, "DEFAULT_FORGE_BAT", r"D:\missing-too\webui-user.bat"):
+                    with patch.object(fc.subprocess, "Popen") as popen:
+                        status = fc.ensure_forge_running()
+        popen.assert_not_called()
         self.assertIn("unavailable", status.lower())
 
     def test_api_disabled_does_not_start_a_second_forge(self) -> None:
@@ -482,6 +511,22 @@ class ForgeClientTests(unittest.TestCase):
         start.assert_called_once()
         unload.assert_not_called()
         self.assertIn("Forge started", status)
+
+    def test_start_runs_bat_by_full_path(self) -> None:
+        import forge_client as fc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bat = Path(tmp) / "webui-user.bat"
+            bat.write_text("@echo off\n", encoding="utf-8")
+            with patch.object(fc, "FORGE_BAT", str(bat)):
+                with patch.object(fc.sys, "platform", "win32"):
+                    with patch.object(fc.subprocess, "Popen") as popen:
+                        err = fc._start_forge_process()
+        self.assertIsNone(err)
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[:2], ["cmd", "/c"])
+        self.assertTrue(Path(argv[2]).is_absolute())
+        self.assertEqual(Path(argv[2]).name, "webui-user.bat")
 
 
 class AttachImagesTests(unittest.TestCase):

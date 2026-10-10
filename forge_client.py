@@ -321,7 +321,8 @@ def _start_forge_process() -> str | None:
         return f"Forge start is Windows-only (platform={sys.platform})"
     try:
         subprocess.Popen(
-            ["cmd", "/c", str(bat.name)],
+            # Full path: cmd skips the cwd when NoDefaultCurrentDirectoryInExePath is set.
+            ["cmd", "/c", str(bat.resolve())],
             cwd=str(bat.parent),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
