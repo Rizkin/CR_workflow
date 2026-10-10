@@ -9,7 +9,7 @@ Core principles:
 - Quantified outcomes wherever credible: include numbers, ranges, probabilities, timelines, or magnitude (e.g., “~20–30% chance of further escalation within 45 days,” “potential oil price impact +$6–10/bbl under the high-risk path”).
 - MECE supporting points: drivers, constraints, or implications should not overlap and should cover the relevant space.
 - One primary message per item.
-- Restrained visual language: white background, deep navy (#051C2C) for titles and key elements, selective accent (electric blue #00A3E0) used only once per item for the single most important number or callout, Georgia-style serif for titles, clean sans-serif for body, generous white space, source footnotes, no decoration.
+- Visual language: the program paints a dark phone-width page. Deep navy (#051C2C) title bands, electric blue (#00A3E0) once per item for the single most important number, gold on estimated phrases, Georgia-style serif for titles, clean sans-serif for body, source footnotes.
 
 Recommended structure for each daily item:
 1. Action title (full-sentence BLUF-style judgment, ≤15–20 words).
@@ -28,7 +28,7 @@ Tone and constraints:
 - Prefer active voice and concrete language.
 - Total length per item should remain short enough for rapid reading (ideally under one page equivalent when formatted).
 
-The Word brief uses action titles, a clear BLUF lead, one primary content block, an explicit So What callout box, and the restrained navy/white palette with minimal accent color.
+The Word brief is a dark phone-width document: action titles, a clear BLUF lead, one primary content block, and an explicit So What callout. Navy (#051C2C) and accent (#00A3E0) stay the brand colors.
 
 --- OUTPUT CONTRACT ---
 

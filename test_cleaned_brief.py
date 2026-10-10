@@ -141,7 +141,11 @@ class RenderTests(unittest.TestCase):
             lowered = xml.lower()
             self.assertGreaterEqual(lowered.count("00a3e0"), 1)
             self.assertIn("051c2c", lowered)
-            self.assertIn("ccecf7", lowered)
+            self.assertIn(cb.SO_WHAT_HEX.lower(), lowered)
+            self.assertIn(cb.INK.lower(), lowered)
+            self.assertIn(cb.CARD.lower(), lowered)
+            doc = Document(str(path))
+            self.assertLessEqual(doc.sections[0].page_width, Inches(6))
             self.assertIn("keeplines", lowered)
             self.assertIn("keepnext", lowered)
             self.assertIn("cantsplit", lowered)
@@ -186,12 +190,14 @@ class RenderTests(unittest.TestCase):
             doc = Document(str(path))
             rels = [rel.reltype for rel in doc.part.rels.values()]
             self.assertTrue(any("image" in rel for rel in rels))
-            # Thumbnail sits in its own column beside the key facts, not full width.
+            # Photo is its own full-width band. A side column squeezes the type on a phone.
             thumbs = [shape for shape in doc.inline_shapes]
             self.assertEqual(len(thumbs), 1)
             self.assertLessEqual(thumbs[0].width, Inches(cb.THUMB_IN) + 1)
-            beside = [t for t in doc.tables if len(t.columns) == 2 and "KEY FACTS" in t.cell(0, 0).text]
-            self.assertEqual(len(beside), 1)
+            self.assertGreater(thumbs[0].width, Inches(3))
+            facts = [t for t in doc.tables if "KEY FACTS" in t.cell(0, 0).text]
+            self.assertEqual(len(facts), 1)
+            self.assertEqual(len(facts[0].columns), 1)
 
     def test_thumbnail_shrinks_large_png_to_jpeg(self) -> None:
         from PIL import Image
@@ -202,6 +208,7 @@ class RenderTests(unittest.TestCase):
         with Image.open(io.BytesIO(thumb)) as img:
             self.assertEqual(img.format, "JPEG")
             self.assertLessEqual(max(img.size), cb.THUMB_PX)
+            self.assertGreater(img.size[0], img.size[1])
         self.assertEqual(cb._thumbnail(b"not an image"), b"not an image")
 
     def test_source_colors_are_stable_per_section(self) -> None:
@@ -325,8 +332,14 @@ class ForgeClientTests(unittest.TestCase):
         self.assertIn("stock photo of Medicare clinic paperwork", captured["json"]["prompt"])
         self.assertIn("glowing lines and particles", captured["json"]["prompt"])
         self.assertIn("no text", captured["json"]["prompt"])
+        self.assertIn("no letters", captured["json"]["prompt"])
+        self.assertIn("no script", captured["json"]["prompt"])
+        self.assertIn("no signage", captured["json"]["prompt"])
         neg = captured["json"]["negative_prompt"]
         self.assertIn("(face:1.6)", neg)
+        self.assertIn("(lettering:1.7)", neg)
+        self.assertIn("(script:1.7)", neg)
+        self.assertIn("(writing:1.7)", neg)
         self.assertIn("(deformed iris, deformed pupils", neg)
         self.assertIn("long neck", neg)
         self.assertIn("flag", neg)
@@ -371,6 +384,11 @@ class ForgeClientTests(unittest.TestCase):
         payment = fc.scene_subject("Seniors can claim the new payment.")
         self.assertNotIn("Seniors", payment)
         self.assertIn("payment", payment)
+
+        paper = fc.scene_subject("A newspaper headline about Medicare payments")
+        self.assertNotIn("newspaper", paper.lower())
+        self.assertNotIn("headline", paper.lower())
+        self.assertIn("Medicare", paper)
 
     def test_choose_checkpoint_prefers_dreamshaper_8_over_xl_and_realistic(self) -> None:
         import forge_client as fc

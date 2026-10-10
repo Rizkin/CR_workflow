@@ -50,7 +50,7 @@ STYLES: dict[str, dict[str, str]] = {
     },
     "war_room": {
         "suffix": (
-            "top-down still life on a dark desk, old paper map, brass compass, "
+            "top-down still life on a dark desk, unmarked map, brass compass, "
             "chess pieces, dramatic side light, moody, shallow focus, no text"
         ),
         "model": "dreamshaper",
@@ -105,7 +105,23 @@ _NO_FACES = (
     "(child:1.4), (crowd:1.4), (celebrity:1.4), (body:1.4), (skin:1.3), "
     "(eyes:1.3), (hands:1.3), "
 )
-NEGATIVE_PROMPT = _NO_FACES + (
+# Lettering is blocked at high weight. Forge draws garbled captions, signs,
+# and scripts when "text" is only a plain negative token.
+_NO_LETTERING = (
+    "(text:1.7), (letters:1.7), (lettering:1.7), (letter:1.6), (word:1.6), "
+    "(words:1.6), (writing:1.7), (script:1.7), (scripts:1.7), (typography:1.6), "
+    "(caption:1.6), (captions:1.6), (subtitle:1.6), (subtitles:1.6), "
+    "(signage:1.6), (sign:1.5), (logo:1.5), (logos:1.5), (watermark:1.5), "
+    "(label:1.5), (labels:1.5), (numbers:1.4), (digits:1.4), (handwriting:1.6), "
+    "(calligraphy:1.6), (alphabet:1.6), (glyph:1.5), (glyphs:1.5), (font:1.5), "
+    "(inscription:1.5), (graffiti:1.4), (characters:1.5), (latin letters:1.5), "
+    "(arabic:1.4), (chinese:1.4), (devanagari:1.4), (cyrillic:1.4), "
+)
+# Appended to every positive prompt so the subject is not asked to letter a surface.
+NO_LETTERING_TAIL = (
+    "unmarked surfaces, no letters, no writing, no script, no signage, no logos, no captions"
+)
+NEGATIVE_PROMPT = _NO_FACES + _NO_LETTERING + (
     "(deformed iris, deformed pupils, semi-realistic, cgi, 3d, render, sketch, "
     "cartoon, drawing, anime:1.4), text, close up, cropped, out of frame, "
     "worst quality, low quality, jpeg artifacts, ugly, duplicate, morbid, "
@@ -131,6 +147,13 @@ _SCENE_KEEP = frozenset(
 _SCENE_STOP = frozenset({"a", "an", "the", "this", "that", "these", "those"})
 _MULTI_NAME = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
 _CAP_WORD = re.compile(r"\b[A-Z][a-z]+(?:['’]s)?\b")
+_LETTER_WORD = re.compile(
+    r"\b(?:text|texts|letter|letters|lettering|writing|script|scripts|"
+    r"caption|captions|subtitle|subtitles|signage|logo|logos|"
+    r"watermark|watermarks|headline|headlines|newspaper|newspapers|"
+    r"typography|handwriting|calligraphy|graffiti|inscription|inscriptions)\b",
+    re.I,
+)
 _HUMAN_WORD = re.compile(
     r"\b(?:people|person|persons|human|humans|man|men|woman|women|child|children|"
     r"senior|seniors|soldier|soldiers|troop|troops|protester|protesters|crowd|crowds|"
@@ -394,6 +417,7 @@ def scene_subject(text: str) -> str:
     raw = _MULTI_NAME.sub(multi_repl, raw)
     raw = _CAP_WORD.sub(cap_repl, raw)
     raw = _HUMAN_WORD.sub(" ", raw)
+    raw = _LETTER_WORD.sub(" ", raw)
     return re.sub(r"\s+", " ", raw).strip(" .,;:—-?!'\"“”")
 
 
@@ -419,13 +443,13 @@ def forge_image(prompt: str, *, source: str = "") -> bytes | None:
         return None
     style = style_for(source, title)
     ensure_checkpoint(style["model"])
-    scene = scene_subject(title) or "papers, charts, and a map on an empty desk"
+    scene = scene_subject(title) or "an empty desk, a lamp, and unmarked terrain"
     negative = NEGATIVE_PROMPT
     extra = style.get("negative_extra") or ""
     if extra:
         negative = f"{negative}, {extra}"
     payload = {
-        "prompt": f"stock photo of {scene}, {style['suffix']}",
+        "prompt": f"stock photo of {scene}, {style['suffix']}, {NO_LETTERING_TAIL}",
         "negative_prompt": negative,
         "steps": 20,
         "width": 512,

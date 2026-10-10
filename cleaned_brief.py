@@ -3,7 +3,7 @@
 
 The writing rules live in prompts/daily_brief.txt. This module asks
 OpenRouter (Qwen3.5 Flash by default) for JSON, drops proper names that are
-not in the digest, draws a navy/accent Word brief, and optionally places one
+not in the digest, draws a dark phone-width Word brief, and optionally places one
 local Forge stock photo per item. A failed model call or a down Forge never
 blocks the file — Telegram still gets the docx.
 """
@@ -38,25 +38,35 @@ PROMPT_PATH = ROOT / "prompts" / "daily_brief.txt"
 CLEANED_MODEL = os.getenv("CLEANED_BRIEF_MODEL", "qwen/qwen3.5-flash-02-23").strip()
 
 NAVY_HEX = "051C2C"
+INK = "0B1220"
+CARD = "152033"
+CARD_ALT = "10192A"
 ACCENT = "00A3E0"
-SO_WHAT_HEX = "CCECF7"
-PHOTO_WELL = "F4F7F8"
-SHADE = "E8ECF0"
+FLASH = "5CE1FF"
+SO_WHAT_HEX = "0C3344"
+PHOTO_WELL = "0E1826"
+SHADE = "3A2E14"
+GOLD = "FFD166"
 
 NAVY = RGBColor(0x05, 0x1C, 0x2C)
 ACCENT_RGB = RGBColor(0x00, 0xA3, 0xE0)
-BODY = RGBColor(0x1C, 0x28, 0x30)
-MUTED = RGBColor(0x5C, 0x6B, 0x73)
+FLASH_RGB = RGBColor(0x5C, 0xE1, 0xFF)
+GOLD_RGB = RGBColor(0xFF, 0xD1, 0x66)
+BODY = RGBColor(0xE7, 0xEE, 0xF5)
+MUTED = RGBColor(0xA8, 0xBB, 0xCC)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+BLUF_RGB = RGBColor(0xD5, 0xE8, 0xF4)
 
 TITLE_FONT = "Georgia"
 BODY_FONT = "Calibri"
-PAGE_INNER = 7.0
-RAIL = 0.12
-NUMBER_COL = 0.75
-THUMB_COL = 1.85
-THUMB_IN = 1.6
-THUMB_PX = 400
+# Narrow page so a phone, which fits the page to the screen, keeps the type large.
+PAGE_WIDTH = 5.5
+PAGE_MARGIN_X = 0.28
+PAGE_INNER = PAGE_WIDTH - (PAGE_MARGIN_X * 2)
+RAIL = 0.16
+NUMBER_COL = 0.72
+THUMB_IN = 4.55
+THUMB_PX = 560
 # One color per source section, in order of first appearance. All read on navy.
 SOURCE_COLORS = ("00A3E0", "FF8C42", "FFD166", "A78BFA", "2DD4BF", "FF6B6B", "7CC4FF")
 
@@ -452,7 +462,12 @@ def _write_marked(
     use_accent = allow_accent and not accent_state["used"]
     for kind, piece in _mark_spans(text, accent, shaded, allow_accent=use_accent):
         run = paragraph.add_run(piece)
-        run_color = ACCENT_RGB if kind == "accent" else color
+        if kind == "accent":
+            run_color = FLASH_RGB
+        elif kind == "shade":
+            run_color = GOLD_RGB
+        else:
+            run_color = color
         _set_run_font(run, font_name, size_pt, run_color, bold=bold or kind == "accent")
         if kind == "accent":
             accent_state["used"] = True
@@ -463,7 +478,7 @@ def _write_marked(
 def _space(paragraph, *, before: float = 0, after: float = 4) -> None:
     paragraph.paragraph_format.space_before = Pt(before)
     paragraph.paragraph_format.space_after = Pt(after)
-    paragraph.paragraph_format.line_spacing = 1.08
+    paragraph.paragraph_format.line_spacing = 1.15
 
 
 def _keep_heading(paragraph) -> None:
@@ -542,18 +557,37 @@ def _prepare_table(table, widths: list[float]) -> None:
         col.set(qn("w:w"), str(int(width * 1440)))
         grid.append(col)
     tbl_pr.addnext(grid)
-    for cell, width in zip(table.rows[0].cells, widths):
-        _cell_width(cell, width)
+    for row in table.rows:
+        for cell, width in zip(row.cells, widths):
+            _cell_width(cell, width)
+
+
+def _set_dark_page(doc: Document) -> None:
+    """Paint the page itself, so the margins are dark when Word shows backgrounds."""
+    background = OxmlElement("w:background")
+    background.set(qn("w:color"), INK)
+    doc.element.insert(0, background)
+    settings = doc.settings.element
+    if settings.find(qn("w:displayBackgroundShape")) is None:
+        settings.append(OxmlElement("w:displayBackgroundShape"))
+
+
+def _clear_body(doc: Document) -> None:
+    body = doc.element.body
+    for child in list(body):
+        if child.tag == qn("w:sectPr"):
+            continue
+        body.remove(child)
 
 
 def _callout_border(cell) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
     borders = OxmlElement("w:tcBorders")
     for edge, spec in (
-        ("top", ("single", "8", ACCENT)),
-        ("left", ("single", "20", ACCENT)),
-        ("bottom", ("single", "8", ACCENT)),
-        ("right", ("nil", "0", "auto")),
+        ("top", ("single", "12", ACCENT)),
+        ("left", ("single", "28", ACCENT)),
+        ("bottom", ("single", "12", ACCENT)),
+        ("right", ("single", "8", ACCENT)),
     ):
         el = OxmlElement(f"w:{edge}")
         val, sz, color = spec
@@ -684,21 +718,32 @@ def _bullet_lines(
     *,
     allow_accent: bool,
 ) -> list[tuple[str, str, float, RGBColor, bool, bool]]:
-    lines = [(label, BODY_FONT, 11, ACCENT_RGB, True, False)]
-    lines.extend((f"•  {row}", BODY_FONT, 12, BODY, False, allow_accent) for row in rows if row)
+    lines = [(label, BODY_FONT, 13, FLASH_RGB, True, False)]
+    lines.extend((f"•  {row}", BODY_FONT, 16, BODY, False, allow_accent) for row in rows if row)
     return lines
 
 
 def _thumbnail(image_bytes: bytes) -> bytes:
-    """Shrink a Forge PNG to a small JPEG for the thumbnail. Original bytes on failure."""
+    """Wide JPEG banner. A square Forge frame would eat the phone page."""
     try:
         from PIL import Image
 
         with Image.open(io.BytesIO(image_bytes)) as img:
             img = img.convert("RGB")
+            w, h = img.size
+            if w >= 2 and h >= 2:
+                target = 16 / 9
+                if w / h > target:
+                    new_w = max(1, int(round(h * target)))
+                    left = max(0, (w - new_w) // 2)
+                    img = img.crop((left, 0, min(w, left + new_w), h))
+                elif w / h < target:
+                    new_h = max(1, int(round(w / target)))
+                    top = max(0, (h - new_h) // 2)
+                    img = img.crop((0, top, w, min(h, top + new_h)))
             img.thumbnail((THUMB_PX, THUMB_PX))
             out = io.BytesIO()
-            img.save(out, format="JPEG", quality=85, optimize=True)
+            img.save(out, format="JPEG", quality=80, optimize=True)
             return out.getvalue()
     except (ImportError, OSError, ValueError):
         return image_bytes
@@ -738,11 +783,11 @@ def _story_banner(doc: Document, item: dict, number: int, color: str) -> None:
     figure = num.paragraphs[0]
     _space(figure, before=0, after=0)
     _keep_heading(figure)
-    _set_run_font(figure.add_run(f"{number:02d}"), TITLE_FONT, 28, RGBColor.from_string(color), bold=True)
+    _set_run_font(figure.add_run(f"{number:02d}"), TITLE_FONT, 26, RGBColor.from_string(color), bold=True)
     lines = [
-        ((item.get("source") or "").upper(), BODY_FONT, 9, RGBColor.from_string(color), True),
+        ((item.get("source") or "").upper(), BODY_FONT, 11, RGBColor.from_string(color), True),
         (item.get("action_title") or "", TITLE_FONT, 18, WHITE, True),
-        (item.get("bluf") or "", BODY_FONT, 12, RGBColor(0xD6, 0xE4, 0xEC), False),
+        (item.get("bluf") or "", BODY_FONT, 15, BLUF_RGB, False),
     ]
     first = True
     for text, font, size, rgb, bold in lines:
@@ -756,11 +801,41 @@ def _story_banner(doc: Document, item: dict, number: int, color: str) -> None:
     _cant_split_row(table.rows[0])
 
 
+def _shade_paragraph(paragraph, fill: str) -> None:
+    p_pr = paragraph._p.get_or_add_pPr()
+    for child in list(p_pr):
+        if child.tag == qn("w:shd"):
+            p_pr.remove(child)
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill)
+    p_pr.append(shd)
+
+
 def _page_break(doc: Document) -> None:
     """One story per page, so a banner never sits alone at the foot of a page."""
     gap = doc.add_paragraph()
     _space(gap, before=0, after=0)
+    _shade_paragraph(gap, INK)
     gap.add_run().add_break(WD_BREAK.PAGE)
+
+
+def _photo_band(doc: Document, image_bytes: bytes) -> None:
+    """Full-width photo under the title. Side-by-side columns are too narrow on a phone."""
+    table = doc.add_table(rows=1, cols=1)
+    _prepare_table(table, [PAGE_INNER])
+    cell = table.rows[0].cells[0]
+    _shade_cell(cell, PHOTO_WELL)
+    _cell_margins(cell, top=80, bottom=80, left=80, right=80)
+    _valign(cell, "center")
+    picture = cell.paragraphs[0]
+    picture.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _space(picture, before=0, after=0)
+    try:
+        picture.add_run().add_picture(io.BytesIO(_thumbnail(image_bytes)), width=Inches(THUMB_IN))
+    except Exception as exc:
+        print(f"[cleaned-brief] could not embed picture ({type(exc).__name__})")
 
 
 def _render_item(doc: Document, item: dict, number: int = 1, color: str = ACCENT) -> None:
@@ -768,95 +843,109 @@ def _render_item(doc: Document, item: dict, number: int = 1, color: str = ACCENT
     shaded = list(item.get("shaded_phrases") or [])
     accent_state = {"used": False}
     _story_banner(doc, item, number, color)
-
     image_bytes = item.get("image_bytes")
-    widths = [PAGE_INNER - THUMB_COL, THUMB_COL] if image_bytes else [PAGE_INNER]
-    body = doc.add_table(rows=1, cols=len(widths))
-    _prepare_table(body, widths)
-    text_cell = body.rows[0].cells[0]
-    _shade_cell(text_cell, "FFFFFF")
-    _cell_margins(text_cell, top=120, bottom=60, left=160, right=160)
-    _valign(text_cell, "top")
     if image_bytes:
-        thumb_cell = body.rows[0].cells[1]
-        _shade_cell(thumb_cell, PHOTO_WELL)
-        _cell_margins(thumb_cell, top=120, bottom=120, left=0, right=0)
-        _valign(thumb_cell, "top")
-        picture = thumb_cell.paragraphs[0]
-        picture.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _space(picture, before=0, after=0)
-        try:
-            picture.add_run().add_picture(io.BytesIO(_thumbnail(image_bytes)), width=Inches(THUMB_IN))
-        except Exception as exc:
-            print(f"[cleaned-brief] could not embed picture ({type(exc).__name__})")
+        _photo_band(doc, image_bytes)
+
+    body = doc.add_table(rows=1, cols=1)
+    _prepare_table(body, [PAGE_INNER])
+    text_cell = body.rows[0].cells[0]
+    _shade_cell(text_cell, CARD)
+    _cell_margins(text_cell, top=120, bottom=80, left=140, right=140)
+    _valign(text_cell, "top")
     lines: list[tuple[str, str, float, RGBColor, bool, bool]] = []
     if item.get("key_facts"):
         lines.extend(_bullet_lines("KEY FACTS", item["key_facts"], allow_accent=True))
     if item.get("drivers"):
         lines.extend(_bullet_lines("DRIVERS AND CONSTRAINTS", item["drivers"], allow_accent=False))
     if not lines:
-        lines.append((item.get("bluf") or "", BODY_FONT, 12, BODY, False, False))
-    _add_marked_lines(text_cell, lines, accent=accent, shaded=shaded, accent_state=accent_state, label_rule=True)
+        lines.append((item.get("bluf") or "", BODY_FONT, 16, BODY, False, False))
+    _add_marked_lines(
+        text_cell, lines, accent=accent, shaded=shaded, accent_state=accent_state, label_rule=True, bullet_hex=FLASH
+    )
 
     so = doc.add_table(rows=1, cols=1)
     _prepare_table(so, [PAGE_INNER])
     so_cell = so.rows[0].cells[0]
     _shade_cell(so_cell, SO_WHAT_HEX)
     _callout_border(so_cell)
-    _cell_margins(so_cell, top=100, bottom=100, left=180, right=160)
-    so_lines = [("⚡ SO WHAT", BODY_FONT, 11, NAVY, True, False)]
+    _cell_margins(so_cell, top=120, bottom=120, left=160, right=140)
+    so_lines = [("⚡ SO WHAT", BODY_FONT, 14, FLASH_RGB, True, False)]
     so_lines.extend(
-        (f"•  {row}", BODY_FONT, 12, BODY, False, True) for row in (item.get("so_what") or []) if row
+        (f"•  {row}", BODY_FONT, 16, BODY, False, True) for row in (item.get("so_what") or []) if row
     )
     _add_marked_lines(
-        so_cell, so_lines, accent=accent, shaded=shaded, accent_state=accent_state, bullet_hex=NAVY_HEX
+        so_cell, so_lines, accent=accent, shaded=shaded, accent_state=accent_state, bullet_hex=FLASH
     )
 
-    foot = doc.add_paragraph()
-    _space(foot, before=6, after=0)
     bits: list[tuple[str, RGBColor, bool]] = []
     if item.get("confidence"):
         bits.append((item["confidence"], MUTED, False))
     if item.get("watch"):
-        bits.append(("Watch: " + "   ·   ".join(item["watch"]), NAVY, False))
+        bits.append(("Watch: " + "   ·   ".join(item["watch"]), WHITE, False))
     if item.get("source"):
         bits.append((f"Source: {item['source']}", MUTED, True))
+    if not bits:
+        return
+    meta = doc.add_table(rows=1, cols=1)
+    _prepare_table(meta, [PAGE_INNER])
+    meta_cell = meta.rows[0].cells[0]
+    _shade_cell(meta_cell, INK)
+    _cell_margins(meta_cell, top=60, bottom=80, left=140, right=120)
+    foot = meta_cell.paragraphs[0]
+    foot.clear()
+    _space(foot, before=0, after=0)
     for idx, (text, color, italic) in enumerate(bits):
         if idx:
             sep = foot.add_run("    ")
-            _set_run_font(sep, BODY_FONT, 10, MUTED)
+            _set_run_font(sep, BODY_FONT, 12, MUTED)
         run = foot.add_run(text)
-        _set_run_font(run, BODY_FONT, 10, color)
+        _set_run_font(run, BODY_FONT, 12, color)
         run.italic = italic
+
+
+def _cover_band(doc: Document, fill: str):
+    table = doc.add_table(rows=1, cols=1)
+    _prepare_table(table, [PAGE_INNER])
+    cell = table.rows[0].cells[0]
+    _shade_cell(cell, fill)
+    _cell_margins(cell, top=100, bottom=80, left=140, right=120)
+    _valign(cell, "center")
+    paragraph = cell.paragraphs[0]
+    paragraph.clear()
+    return cell, paragraph
 
 
 def render_docx(deck: dict, date_iso: str, path: Path) -> Path:
     doc = Document()
+    _set_dark_page(doc)
     section = doc.sections[0]
-    section.page_width = Inches(8.5)
+    section.page_width = Inches(PAGE_WIDTH)
     section.page_height = Inches(11)
-    section.left_margin = Inches(0.75)
-    section.right_margin = Inches(0.75)
-    section.top_margin = Inches(0.65)
-    section.bottom_margin = Inches(0.65)
+    section.left_margin = Inches(PAGE_MARGIN_X)
+    section.right_margin = Inches(PAGE_MARGIN_X)
+    section.top_margin = Inches(0.32)
+    section.bottom_margin = Inches(0.36)
     normal = doc.styles["Normal"]
     normal.font.name = BODY_FONT
-    normal.font.size = Pt(12)
+    normal.font.size = Pt(16)
     normal.font.color.rgb = BODY
     doc.core_properties.title = f"Cleaned brief {date_iso}"
+    _clear_body(doc)
 
     footer = section.footer.paragraphs[0]
     footer.clear()
     _space(footer, before=0, after=0)
+    _shade_paragraph(footer, INK)
     mark = footer.add_run("CLEANED BRIEF")
-    _set_run_font(mark, BODY_FONT, 9, ACCENT_RGB, bold=True)
+    _set_run_font(mark, BODY_FONT, 10, FLASH_RGB, bold=True)
     date_run = footer.add_run(f"    {date_iso}    ·    page ")
-    _set_run_font(date_run, BODY_FONT, 9, MUTED)
+    _set_run_font(date_run, BODY_FONT, 10, MUTED)
     page = OxmlElement("w:fldSimple")
     page.set(qn("w:instr"), "PAGE")
     page_run = OxmlElement("w:r")
     page_rpr = OxmlElement("w:rPr")
-    for tag, attr, val in (("w:color", "w:val", "5C6B73"), ("w:sz", "w:val", "18")):
+    for tag, attr, val in (("w:color", "w:val", "A8BBCC"), ("w:sz", "w:val", "20")):
         el = OxmlElement(tag)
         el.set(qn(attr), val)
         page_rpr.append(el)
@@ -875,55 +964,63 @@ def render_docx(deck: dict, date_iso: str, path: Path) -> Path:
     except ValueError:
         weekday = date_iso
 
-    opening = doc.add_paragraph()
-    _space(opening, before=0, after=6)
+    _mast, opening = _cover_band(doc, INK)
+    _space(opening, before=0, after=2)
     _keep_heading(opening)
     kicker = opening.add_run("THE DAILY BRIEF")
-    _set_run_font(kicker, TITLE_FONT, 14, NAVY, bold=True)
+    _set_run_font(kicker, TITLE_FONT, 16, FLASH_RGB, bold=True)
     dot = opening.add_run("   ●   ")
-    _set_run_font(dot, BODY_FONT, 9, ACCENT_RGB)
+    _set_run_font(dot, BODY_FONT, 12, GOLD_RGB)
     when = opening.add_run(weekday.upper())
-    _set_run_font(when, BODY_FONT, 9, MUTED, bold=True)
+    _set_run_font(when, BODY_FONT, 12, GOLD_RGB, bold=True)
     _banner(
         doc,
         [
-            ("TODAY'S GOVERNING THOUGHT", BODY_FONT, 9, ACCENT_RGB, True),
-            (thought, TITLE_FONT, 24 if len(thought) <= 110 else 17, WHITE, True),
+            ("TODAY'S GOVERNING THOUGHT", BODY_FONT, 11, FLASH_RGB, True),
+            (thought, TITLE_FONT, 20 if len(thought) <= 80 else 16, WHITE, True),
             (
                 f"{len(items)} stories   ·   {len(colors)} sources   ·   {date_iso}",
                 BODY_FONT,
-                11,
-                RGBColor(0xD6, 0xE4, 0xEC),
+                13,
+                BLUF_RGB,
                 False,
             ),
         ],
     )
     note = (deck.get("picture_note") or "").strip()
     if note:
-        note_p = doc.add_paragraph()
-        _space(note_p, before=8, after=4)
+        _note_cell, note_p = _cover_band(doc, SHADE)
+        _space(note_p, before=0, after=0)
         note_run = note_p.add_run(f"No pictures in this file. {note}")
-        _set_run_font(note_run, BODY_FONT, 12, ACCENT_RGB, bold=True)
-    index_gap = doc.add_paragraph()
-    _space(index_gap, before=8, after=2)
-    _keep_heading(index_gap)
-    index_label = index_gap.add_run("IN THIS BRIEF")
-    _set_run_font(index_label, BODY_FONT, 11, ACCENT_RGB, bold=True)
-    _label_rule(index_gap)
+        _set_run_font(note_run, BODY_FONT, 14, GOLD_RGB, bold=True)
+    index = doc.add_table(rows=1 + len(items), cols=1)
+    _prepare_table(index, [PAGE_INNER])
+    head = index.rows[0].cells[0]
+    _shade_cell(head, NAVY_HEX)
+    _cell_margins(head, top=100, bottom=60, left=140, right=120)
+    label = head.paragraphs[0]
+    label.clear()
+    _space(label, before=0, after=0)
+    _keep_heading(label)
+    _label_rule(label)
+    _set_run_font(label.add_run("IN THIS BRIEF"), BODY_FONT, 13, FLASH_RGB, bold=True)
     for number, item in enumerate(items, start=1):
-        row = doc.add_paragraph()
-        _space(row, before=3, after=3)
-        row.paragraph_format.left_indent = Pt(30)
-        row.paragraph_format.first_line_indent = Pt(-30)
+        cell = index.rows[number].cells[0]
+        _shade_cell(cell, CARD if number % 2 else CARD_ALT)
+        _cell_margins(cell, top=70, bottom=70, left=120, right=100)
+        _cant_split_row(index.rows[number])
+        row = cell.paragraphs[0]
+        row.clear()
+        _space(row, before=0, after=0)
         source = item.get("source") or ""
         color = colors.get(source, ACCENT)
-        num_run = row.add_run(f"{number:02d}\t")
-        _set_run_font(num_run, TITLE_FONT, 12, RGBColor.from_string(color), bold=True)
+        num_run = row.add_run(f"{number:02d}  ")
+        _set_run_font(num_run, TITLE_FONT, 16, RGBColor.from_string(color), bold=True)
         title_run = row.add_run(item.get("action_title") or "")
-        _set_run_font(title_run, TITLE_FONT, 12, NAVY, bold=True)
+        _set_run_font(title_run, TITLE_FONT, 15, WHITE, bold=True)
         if source:
             row.add_run("  ")
-            _chip(row, source, color, size_pt=8)
+            _chip(row, source, color, size_pt=10)
     for number, item in enumerate(items, start=1):
         _page_break(doc)
         _render_item(doc, item, number, colors.get(str(item.get("source") or ""), ACCENT))
