@@ -4193,10 +4193,7 @@ def build_and_deliver_digest(
     write_digest_docx(text, docx_path, source_name=md_path.name)
     log(f"Saved digest Word file: {docx_path}")
 
-    log(
-        f"Digest kept local (not sent to Telegram): {md_path.name} + {docx_path.name}. "
-        "Telegram delivery is the analyst brief."
-    )
+    log(f"Digest kept local (not sent to Telegram): {md_path.name} + {docx_path.name}.")
     return md_path, docx_path
 
 

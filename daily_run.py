@@ -158,6 +158,11 @@ def _summarizer_args(content_day: date, *, no_telegram: bool) -> argparse.Namesp
     )
 
 
+def youtube_items_on_disk(items: list[dict]) -> list[dict]:
+    """Per-video summaries for the day. X desk tweet files do not count."""
+    return [it for it in items if it.get("video_id") != "tweets"]
+
+
 def send_or_fail(path: Path, caption: str) -> None:
     if yts.send_telegram_document(path, caption):
         log(f"Sent Telegram document: {path.name}")
@@ -178,7 +183,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
       2 queued Whisper, then unload Whisper
       3 summarize (Ollama)
       3b X desk tweets (twitterapi.io + Ollama)
-      3c digest (Ollama; skipped when newly_summarized < 1)
+      3c digest (Ollama; skipped only when the day has no YouTube summary files)
       4 cleaned brief (OpenRouter, prompts/daily_brief.txt → pptx)
       5 Telegram + token CSV (CPU; CSV flushed in main)
     """
@@ -204,9 +209,36 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         f"outputs digest_{content_day.strftime('%Y%m%d')}.md/.docx, "
         f"cleaned-{content_day.isoformat()}.pptx | model={ns.model}"
     )
-    log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
-    rc, newly = yts.run_channels_file(ns, auto_digest=False)
-    log(f"Channel pass: newly_summarized={newly} exit={rc}")
+    channels = yts.parse_channels_file(Path(ns.channels))
+    on_disk = youtube_items_on_disk(
+        yts.collect_digest_items(
+            SAVE_DIR,
+            ns.days,
+            channels,
+            content_day=content_day,
+            lookback_days=DEFAULT_LOOKBACK_DAYS,
+        )
+    )
+    if on_disk:
+        log(
+            f"{len(on_disk)} YouTube summary file(s) already on disk for "
+            f"{content_day.isoformat()}; skipping YouTube listing, upload-date "
+            "fetches, captions, and audio."
+        )
+        rc = 0
+    else:
+        log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
+        rc, newly = yts.run_channels_file(ns, auto_digest=False)
+        log(f"Channel pass: newly_summarized={newly} exit={rc}")
+        on_disk = youtube_items_on_disk(
+            yts.collect_digest_items(
+                SAVE_DIR,
+                ns.days,
+                channels,
+                content_day=content_day,
+                lookback_days=DEFAULT_LOOKBACK_DAYS,
+            )
+        )
 
     log("Phase 3b: X desk tweets (after YouTube, before digest)")
     t_tweets = time.perf_counter()
@@ -218,20 +250,20 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
     )
     log(f"X desk wall {time.perf_counter() - t_tweets:.1f}s path={tweet_path or 'skipped'}")
 
-    if newly < 1:
+    if not on_disk:
         log(
-            f"No new videos; skipping digest, cleaned brief, and the Telegram send "
+            f"No YouTube summaries for {content_day.isoformat()}; "
+            f"skipping digest, cleaned brief, and the Telegram send "
             f"(X desk file is still written when tweets exist). "
             f"Job wall {time.perf_counter() - job_t0:.1f}s"
         )
         return rc
 
-    channels = yts.parse_channels_file(Path(ns.channels))
     t_digest = time.perf_counter()
     result = yts.build_and_deliver_digest(ns, channel_urls=channels)
     log(f"Digest wall {time.perf_counter() - t_digest:.1f}s")
     if result is None:
-        log("ERROR: at least one new video but digest was not built")
+        log("ERROR: YouTube summaries are on disk but the digest was not built")
         return 1
     _md_path, docx_path = result
     log(f"Digest kept local (not sent to Telegram): {_md_path.name} + {docx_path.name}")
