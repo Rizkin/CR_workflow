@@ -40,7 +40,7 @@ python yt_summarize.py --resolve-telegram-chat
 
 5. Copy **her** printed `chat_id` into `.env` as `TELEGRAM_CHAT_ID=...`.
 6. **Alternative — shared group:** create a private Telegram group, add your sister and the bot, post once, re-run `--resolve-telegram-chat`, use the group’s (usually negative) chat_id. She never has to DM the bot.
-7. After saving `.env`, the daily job sends **only** `summaries/analyst-brief-YYYY-MM-DD.docx` via Telegram. Digest files stay local.
+7. After saving `.env`, the daily job sends **only** `summaries/cleaned-YYYY-MM-DD.pptx` via Telegram. Digest files stay local. `OPENROUTER_API_KEY` is required for that deck.
 
 To confirm the bot works without summarizing YouTube, send one test via PowerShell after both values are set (do not paste the token into chat logs):
 
@@ -114,9 +114,9 @@ Windows Task Scheduler runs **`CR_workflow Daily Brief`** every day at **07:00 I
 1. Lists `channels.txt` (channels **and** playlists) for videos published in the previous **1 IST calendar day** (midnight–midnight Asia/Kolkata). Example: 7:00 a.m. on 26 Aug covers 25 Aug 00:00 ≤ t < 26 Aug 00:00 IST — not a UTC rolling window. Output filenames still use the content day (25 Aug).
 2. **Phase 1:** captions only (no GPU). Sleeps **before** each caption fetch (default 15s). Timedtext 429 is retried per video, then yt-dlp subs. One video’s 429 does not abort the batch.
 3. **Phase 2:** all queued Whisper jobs (local faster-whisper first), then **unload Whisper** so VRAM is free.
-4. **Phase 3+:** Ollama summarize + digest + analyst brief (never overlapping Whisper GPU). Skip already-saved ids; skip >90 min.
-5. If **≥1 new video**: build `digest_YYYYMMDD.md` + `.docx` (local only), then `analyst-brief-YYYY-MM-DD.docx` and send **only the brief** via Telegram `sendDocument`.
-6. If **0 new videos**: skip digest, skip analyst brief, skip the brief file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping.
+4. **Phase 3+:** Ollama summarize + digest (never overlapping Whisper GPU). Skip already-saved ids; skip >90 min.
+5. If **≥1 new video**: build `digest_YYYYMMDD.md` + `.docx` (local only), then `cleaned-YYYY-MM-DD.pptx` from `prompts/daily_brief.txt` and send **only that deck** via Telegram `sendDocument`.
+6. If **0 new videos**: skip digest, skip the cleaned brief, skip the file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping.
 7. If the Python job **exits non-zero** (Ollama down with no fallback, crash, Telegram send of the brief fails), send a **short Telegram text** ping that it failed (no secrets). “No new videos” is success.
 
 Output filenames and the CSV `date` column use the **content day** (yesterday IST — the 1-day lookback window), not the morning’s date. Logs use the **run-morning** IST date: `logs/daily_YYYYMMDD.log`.
@@ -153,14 +153,14 @@ Does **not** change the scheduled time. Already-saved videos are skipped (no ful
 
 ### Token usage CSV
 
-`d:\CR_workflow\token_usage.csv` — one row per IST content day. Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. A second run on the same IST day **adds** tokens into that row. Counts come from Ollama `prompt_eval_count` / `eval_count` (and OpenRouter `usage.*` if fallback ran). Local Ollama **usd_est delta is 0**. OpenRouter fallback still uses list prices (`OPENROUTER_PRICE_IN_PER_M` / `OPENROUTER_PRICE_OUT_PER_M`). Whisper is not logged.
+`d:\CR_workflow\token_usage.csv` — one row per IST content day. Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. A second run on the same IST day **adds** tokens into that row. Counts come from Ollama `prompt_eval_count` / `eval_count` and OpenRouter `usage.*` (cleaned brief and any fallback). Local Ollama **usd_est delta is 0**. OpenRouter calls use list prices (`OPENROUTER_PRICE_IN_PER_M` / `OPENROUTER_PRICE_OUT_PER_M`). Whisper is not logged.
 
 ```powershell
 .\.venv\Scripts\python.exe test_token_usage.py
 ```
 
 ## Notes
-- Single-video Telegram messages over 4096 chars are auto-split. The daily digest is one `sendDocument` of the `.docx`, not split text.
+- Single-video Telegram messages over 4096 chars are auto-split. The daily job sends one `sendDocument` of `cleaned-YYYY-MM-DD.pptx`.
 - Videos over 90 minutes are skipped by default. Shorter videos with long transcripts still use map-reduce (`OLLAMA_MAX_WORDS_SINGLE_PASS` default 20000 for local 2B). A large digest uses the same map-reduce idea if notes exceed one call.
 - Keep Ollama running overnight (or accept OpenRouter fallback). Preflight fails clearly if Ollama is down and `OPENROUTER_API_KEY` is blank.
 - If a video has **no captions** and no Whisper provider (local `WHISPER_PYTHON`/`WHISPER_CLI`, Groq, or OpenRouter STT), the script tells you. If YouTube **rate-limits** captions (429 / IpBlocked) and no STT provider is configured, that video fails with “YouTube rate-limited captions” — not “no captions.” Wait before a full rerun.

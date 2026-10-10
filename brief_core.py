@@ -29,7 +29,7 @@ from llm_client import LlmError, LlmRateLimitError, chat as llm_chat, default_mo
 load_dotenv()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-5.5").strip()
 DEFAULT_MODEL = default_model()
 
 

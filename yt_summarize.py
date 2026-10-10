@@ -96,7 +96,7 @@ load_dotenv()
 # ------------------------------- configuration ------------------------------ #
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-5.5").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = llm_default_model()
 
@@ -2734,6 +2734,8 @@ def _document_mime(path: Path) -> str:
     suf = path.suffix.lower()
     if suf == ".docx":
         return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if suf == ".pptx":
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     if suf == ".md":
         return "text/markdown"
     if suf == ".txt":

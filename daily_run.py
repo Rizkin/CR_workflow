@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily 7:00 a.m. IST orchestrator: summarize → digest → analyst brief → Telegram → token CSV.
+"""Daily 7:00 a.m. IST orchestrator: summarize → digest → cleaned brief → Telegram → token CSV.
 
 Scheduled Task: "CR_workflow Daily Brief". Run now without touching the schedule:
 
@@ -42,7 +42,8 @@ from token_usage import (  # noqa: E402
 )
 import yt_summarize as yts  # noqa: E402
 import tweet_pull  # noqa: E402
-from brief_core import BriefError, default_output_path, run_pipeline, write_brief_artifacts  # noqa: E402
+from brief_core import BriefError  # noqa: E402
+from cleaned_brief import CleanedBriefError, cleaned_output_path, run_cleaned_brief  # noqa: E402
 from llm_client import LlmError, default_model, preflight_llm, reset_backend  # noqa: E402
 import whisper_local  # noqa: E402
 from error_log import mark_recovered, record_job_failure, redact  # noqa: E402
@@ -163,7 +164,7 @@ def send_or_fail(path: Path, caption: str) -> None:
         return
     if not yts.telegram_delivery_configured():
         raise yts.SummarizerError(
-            yts.telegram_not_configured_hint() + "; analyst-brief file send skipped"
+            yts.telegram_not_configured_hint() + "; cleaned brief file send skipped"
         )
     raise yts.SummarizerError(f"Telegram sendDocument failed for {path.name}")
 
@@ -178,7 +179,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
       3 summarize (Ollama)
       3b X desk tweets (twitterapi.io + Ollama)
       3c digest (Ollama; skipped when newly_summarized < 1)
-      4 analyst brief (Ollama)
+      4 cleaned brief (OpenRouter, prompts/daily_brief.txt → pptx)
       5 Telegram + token CSV (CPU; CSV flushed in main)
     """
     reset_usage()
@@ -188,6 +189,10 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
     status = preflight_llm()
     log(f"Phase 0 preflight: {status} ({time.perf_counter() - job_t0:.1f}s)")
     log(f"Whisper: {whisper_local.preflight_whisper(required=False)}")
+    if not (os.getenv("OPENROUTER_API_KEY") or "").strip():
+        raise CleanedBriefError(
+            "OPENROUTER_API_KEY isn't set. The cleaned brief is the file Telegram sends."
+        )
     ns = _summarizer_args(content_day, no_telegram=True)
     ns.model = default_model()
     yts.MAX_RETRIES = max(0, int(ns.max_retries))
@@ -197,7 +202,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         f"listing window {win_start.strftime('%Y-%m-%d %H:%M')} <= t < "
         f"{win_end.strftime('%Y-%m-%d %H:%M')} IST ({DEFAULT_LOOKBACK_DAYS} day(s)) | "
         f"outputs digest_{content_day.strftime('%Y%m%d')}.md/.docx, "
-        f"analyst-brief-{content_day.isoformat()}.docx | model={ns.model}"
+        f"cleaned-{content_day.isoformat()}.pptx | model={ns.model}"
     )
     log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
     rc, newly = yts.run_channels_file(ns, auto_digest=False)
@@ -215,7 +220,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
 
     if newly < 1:
         log(
-            f"No new videos; skipping digest, analyst brief, and the analyst-brief Telegram send "
+            f"No new videos; skipping digest, cleaned brief, and the Telegram send "
             f"(X desk file is still written when tweets exist). "
             f"Job wall {time.perf_counter() - job_t0:.1f}s"
         )
@@ -229,25 +234,15 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         log("ERROR: at least one new video but digest was not built")
         return 1
     _md_path, docx_path = result
-    log(
-        f"Digest kept local (not sent to Telegram): {_md_path.name} + {docx_path.name}"
-    )
+    log(f"Digest kept local (not sent to Telegram): {_md_path.name} + {docx_path.name}")
 
-    log(f"Phase 4: analyst brief from {docx_path.name} (Ollama / LLM) ...")
+    log(f"Phase 4: cleaned brief from {docx_path.name} (OpenRouter) ...")
     t_brief = time.perf_counter()
-    markdown, meta = run_pipeline(
-        docx_path, model=ns.model, date_override=content_day.isoformat()
-    )
-    log(f"Phase 4 brief wall {time.perf_counter() - t_brief:.1f}s")
-    out = write_brief_artifacts(
-        markdown, default_output_path(docx_path, content_day.isoformat())
-    )
+    out = run_cleaned_brief(docx_path, date_iso=content_day.isoformat())
+    log(f"Phase 4 cleaned brief wall {time.perf_counter() - t_brief:.1f}s")
     log(f"Wrote {out}")
-    counts = meta.get("desk_counts") or {}
-    desk_bits = ", ".join(f"{k}={v}" for k, v in counts.items() if v)
-    log(f"Items: {meta.get('item_count')} | desks: {desk_bits or 'none'}")
     if not no_telegram:
-        caption = f"Analyst brief {content_day.isoformat()}"
+        caption = f"Cleaned brief {content_day.isoformat()}"
         send_or_fail(out, caption)
     log(f"Job wall {time.perf_counter() - job_t0:.1f}s")
     return rc
@@ -435,7 +430,7 @@ def print_dry_run(content_day: date, morning_ymd: str) -> None:
     log(f"X desk brief: {SAVE_DIR / tweet_pull.X_DESK_NAME / f'{ymd}_brief.md'}")
     log(f"X desk review: {SAVE_DIR / tweet_pull.X_DESK_NAME / f'{ymd}_review.md'}")
     log(f"Digest: {SAVE_DIR / f'digest_{ymd}.md'} + .docx")
-    log(f"Analyst brief: {SAVE_DIR / f'analyst-brief-{content_day.isoformat()}.docx'}")
+    log(f"Cleaned brief: {cleaned_output_path(SAVE_DIR / f'digest_{ymd}.docx', content_day.isoformat())}")
     log(f"Token CSV: {DEFAULT_CSV_PATH} row date={content_day.isoformat()}")
     log(f"Log file: {LOG_DIR / f'daily_{morning_ymd}.log'}")
     log(f"Task name: {TASK_NAME}")
@@ -444,7 +439,7 @@ def print_dry_run(content_day: date, morning_ymd: str) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Daily IST orchestrator for CR_workflow (summaries + digest + analyst brief)."
+        description="Daily IST orchestrator for CR_workflow (summaries + digest + cleaned brief)."
     )
     p.add_argument(
         "--once",
