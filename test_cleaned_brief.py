@@ -238,8 +238,9 @@ class RenderTests(unittest.TestCase):
             _digest(digest)
             chat = unittest.mock.Mock(side_effect=fake_chat)
             with patch.object(cb, "openrouter_chat", chat):
-                with patch.object(cb, "forge_image", return_value=None):
-                    out = cb.run_cleaned_brief(digest, with_images=True)
+                with patch.object(cb, "ensure_forge_running", return_value="Forge up"):
+                    with patch.object(cb, "forge_image", return_value=None):
+                        out = cb.run_cleaned_brief(digest, with_images=True)
             self.assertEqual(chat.call_count, 0)
             self.assertEqual(out.name, "cleaned-2026-10-09.docx")
             text, _xml = _docx_dump(out)
@@ -267,8 +268,9 @@ class RenderTests(unittest.TestCase):
             digest = Path(tmp) / "digest_20261009.docx"
             _digest(digest)
             with patch.object(cb, "openrouter_chat", side_effect=cb.LlmError("down")):
-                with patch.object(cb, "forge_image", return_value=None):
-                    out = cb.run_cleaned_brief(digest)
+                with patch.object(cb, "ensure_forge_running", return_value="Forge up"):
+                    with patch.object(cb, "forge_image", return_value=None):
+                        out = cb.run_cleaned_brief(digest)
             self.assertTrue(out.is_file())
             self.assertEqual(out.suffix, ".docx")
             text, _xml = _docx_dump(out)
