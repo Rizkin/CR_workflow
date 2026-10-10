@@ -242,21 +242,31 @@ class ForgeClientTests(unittest.TestCase):
     def test_forge_image_returns_none_when_unreachable(self) -> None:
         import forge_client as fc
 
-        with patch.object(fc, "forge_reachable", return_value=False):
+        with patch.object(fc, "forge_probe", return_value="down"):
             self.assertIsNone(fc.forge_image("Food prices constrain trade."))
 
     def test_ensure_forge_running_warns_when_bat_missing(self) -> None:
         import forge_client as fc
 
-        with patch.object(fc, "forge_reachable", return_value=False):
+        with patch.object(fc, "forge_probe", return_value="down"):
             with patch.object(fc, "FORGE_BAT", r"D:\missing\webui-user.bat"):
                 status = fc.ensure_forge_running()
+        self.assertIn("unavailable", status.lower())
+
+    def test_api_disabled_does_not_start_a_second_forge(self) -> None:
+        import forge_client as fc
+
+        with patch.object(fc, "forge_probe", return_value="api-disabled"):
+            with patch.object(fc, "_start_forge_process") as start:
+                status = fc.ensure_forge_running(unload=False)
+        start.assert_not_called()
+        self.assertIn("--api", status)
         self.assertIn("unavailable", status.lower())
 
     def test_image_step_leaves_checkpoint_loaded(self) -> None:
         import forge_client as fc
 
-        with patch.object(fc, "forge_reachable", return_value=True):
+        with patch.object(fc, "forge_probe", return_value="ok"):
             with patch.object(fc, "unload_checkpoint") as unload:
                 status = fc.ensure_forge_running(unload=False)
         unload.assert_not_called()
@@ -267,11 +277,11 @@ class ForgeClientTests(unittest.TestCase):
 
         seen = {"n": 0}
 
-        def reachable(*_a, **_k) -> bool:
+        def probe(*_a, **_k) -> str:
             seen["n"] += 1
-            return seen["n"] > 1
+            return "ok" if seen["n"] > 1 else "down"
 
-        with patch.object(fc, "forge_reachable", side_effect=reachable):
+        with patch.object(fc, "forge_probe", side_effect=probe):
             with patch.object(fc, "_start_forge_process", return_value=None) as start:
                 with patch.object(fc, "unload_checkpoint") as unload:
                     status = fc.ensure_forge_running(unload=False)

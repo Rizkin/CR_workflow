@@ -35,12 +35,32 @@ NEGATIVE_PROMPT = (
 )
 
 
-def forge_reachable(*, timeout: float = 5.0) -> bool:
+def forge_probe(*, timeout: float = 5.0) -> str:
+    """'ok' when /sdapi answers, 'api-disabled' on HTTP 404, otherwise 'down'.
+
+    Forge serves the Gradio UI without --api. That process is up, but
+    /sdapi/v1/sd-models is 404, which is not the same as a closed port.
+    """
     try:
         r = requests.get(f"{FORGE_URL}/sdapi/v1/sd-models", timeout=timeout)
     except requests.RequestException:
-        return False
-    return bool(r.ok)
+        return "down"
+    if r.ok:
+        return "ok"
+    if r.status_code == 404:
+        return "api-disabled"
+    return "down"
+
+
+def forge_reachable(*, timeout: float = 5.0) -> bool:
+    return forge_probe(timeout=timeout) == "ok"
+
+
+_API_OFF = (
+    "Forge unavailable (REST API is off). Add --api to COMMANDLINE_ARGS in "
+    "webui-user.bat (for example --xformers --always-low-vram --api) and restart Forge. "
+    "Slides will ship without images"
+)
 
 
 def unload_checkpoint() -> bool:
@@ -79,7 +99,10 @@ def ensure_forge_running(*, unload: bool = True) -> str:
     The image step calls this with unload=False so the next txt2img can load it.
     Never raises. Missing bat / port never opens → warning string; job continues.
     """
-    if forge_reachable():
+    state = forge_probe()
+    if state == "api-disabled":
+        return _API_OFF
+    if state == "ok":
         if not unload:
             return f"Forge up at {FORGE_URL}"
         if unload_checkpoint():
@@ -92,7 +115,10 @@ def ensure_forge_running(*, unload: bool = True) -> str:
 
     deadline = time.monotonic() + max(15, FORGE_WAIT_SECONDS)
     while time.monotonic() < deadline:
-        if forge_reachable():
+        state = forge_probe()
+        if state == "api-disabled":
+            return _API_OFF
+        if state == "ok":
             if not unload:
                 return f"Forge started at {FORGE_URL}"
             if unload_checkpoint():
@@ -110,7 +136,14 @@ def forge_image(prompt: str) -> bytes | None:
     title = " ".join((prompt or "").split())
     if not title:
         return None
-    if not forge_reachable(timeout=3.0):
+    state = forge_probe(timeout=3.0)
+    if state == "api-disabled":
+        print(
+            f"[forge] REST API is off at {FORGE_URL} (add --api to COMMANDLINE_ARGS); "
+            f"no image for: {title[:80]}"
+        )
+        return None
+    if state != "ok":
         print(f"[forge] not reachable at {FORGE_URL}; no image for: {title[:80]}")
         return None
     payload = {
