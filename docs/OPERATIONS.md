@@ -98,7 +98,7 @@ Overnight:
 
 ## Empty-day skip
 
-If the content day has **no YouTube summary files** on disk: skip digest, skip the cleaned brief, skip the file send. Exit **0**. Videos already summarized on a previous run still count, so a rerun sends `cleaned-YYYY-MM-DD.pptx`. An X desk file alone does not. Still upsert today’s `token_usage.csv` row. **No** failure ping.
+If the content day already has YouTube summary files, the job does **not** call yt-dlp (no channel listing, no upload-date fetch, no captions, no audio). It builds the digest from those files and sends `cleaned-YYYY-MM-DD.pptx`. If the day has **no** YouTube summary files, it lists YouTube once. An X desk file alone does not send the deck. Still upsert today’s `token_usage.csv` row. **No** failure ping when the day is empty.
 
 This skip does **not** look at tweets. If YouTube is empty but `tweet_pull` found posts, the job still **writes** `summaries/X desk/YYYYMMDD_tweets.md` and still **skips** digest / brief / Telegram. Tweets alone never open the digest path.
 

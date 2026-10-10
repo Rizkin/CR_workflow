@@ -209,9 +209,36 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         f"outputs digest_{content_day.strftime('%Y%m%d')}.md/.docx, "
         f"cleaned-{content_day.isoformat()}.pptx | model={ns.model}"
     )
-    log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
-    rc, newly = yts.run_channels_file(ns, auto_digest=False)
-    log(f"Channel pass: newly_summarized={newly} exit={rc}")
+    channels = yts.parse_channels_file(Path(ns.channels))
+    on_disk = youtube_items_on_disk(
+        yts.collect_digest_items(
+            SAVE_DIR,
+            ns.days,
+            channels,
+            content_day=content_day,
+            lookback_days=DEFAULT_LOOKBACK_DAYS,
+        )
+    )
+    if on_disk:
+        log(
+            f"{len(on_disk)} YouTube summary file(s) already on disk for "
+            f"{content_day.isoformat()}; skipping YouTube listing, upload-date "
+            "fetches, captions, and audio."
+        )
+        rc = 0
+    else:
+        log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
+        rc, newly = yts.run_channels_file(ns, auto_digest=False)
+        log(f"Channel pass: newly_summarized={newly} exit={rc}")
+        on_disk = youtube_items_on_disk(
+            yts.collect_digest_items(
+                SAVE_DIR,
+                ns.days,
+                channels,
+                content_day=content_day,
+                lookback_days=DEFAULT_LOOKBACK_DAYS,
+            )
+        )
 
     log("Phase 3b: X desk tweets (after YouTube, before digest)")
     t_tweets = time.perf_counter()
@@ -223,16 +250,6 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
     )
     log(f"X desk wall {time.perf_counter() - t_tweets:.1f}s path={tweet_path or 'skipped'}")
 
-    channels = yts.parse_channels_file(Path(ns.channels))
-    on_disk = youtube_items_on_disk(
-        yts.collect_digest_items(
-            SAVE_DIR,
-            ns.days,
-            channels,
-            content_day=content_day,
-            lookback_days=DEFAULT_LOOKBACK_DAYS,
-        )
-    )
     if not on_disk:
         log(
             f"No YouTube summaries for {content_day.isoformat()}; "
@@ -241,11 +258,6 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
             f"Job wall {time.perf_counter() - job_t0:.1f}s"
         )
         return rc
-    if newly < 1:
-        log(
-            f"{len(on_disk)} YouTube summary file(s) already on disk for "
-            f"{content_day.isoformat()}; building digest and cleaned brief."
-        )
 
     t_digest = time.perf_counter()
     result = yts.build_and_deliver_digest(ns, channel_urls=channels)
