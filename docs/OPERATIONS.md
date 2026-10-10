@@ -156,7 +156,7 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 **Local Forge images (cleaned brief)**
 
 - `FORGE_URL` (default `http://127.0.0.1:7860`)
-- `FORGE_BAT` (default `D:\stable-diffusion-webui-forge\webui-user.bat`) — Phase 0 and `cleaned_brief.py` start this when the port is closed
+- `FORGE_BAT` (default `D:\stable-diffusion-webui-forge\webui-user.bat`) — Phase 0 and `cleaned_brief.py` start this when the port is closed. `COMMANDLINE_ARGS` must include `--api`
 - `FORGE_WAIT_SECONDS` (default 180), `FORGE_IMAGE_TIMEOUT` (default 180). The first image reloads the ~2.1GB checkpoint, so the image timeout matches the cold-start wait.
 
 **X / twitterapi.io (required for tweet pull)**
