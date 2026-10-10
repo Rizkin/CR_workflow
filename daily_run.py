@@ -44,7 +44,14 @@ import yt_summarize as yts  # noqa: E402
 import tweet_pull  # noqa: E402
 from brief_core import BriefError  # noqa: E402
 from cleaned_brief import CleanedBriefError, cleaned_output_path, run_cleaned_brief  # noqa: E402
-from llm_client import LlmError, default_model, preflight_llm, reset_backend  # noqa: E402
+from forge_client import ensure_forge_running  # noqa: E402
+from llm_client import (  # noqa: E402
+    LlmError,
+    default_model,
+    preflight_llm,
+    reset_backend,
+    unload_ollama_model,
+)
 import whisper_local  # noqa: E402
 from error_log import mark_recovered, record_job_failure, redact  # noqa: E402
 
@@ -172,14 +179,14 @@ def send_or_fail(path: Path, caption: str) -> None:
 def run_job(content_day: date, *, no_telegram: bool) -> int:
     """Full stack for one IST content day. Returns process exit code.
 
-    GPU phases (never overlap Whisper and Ollama):
-      0 preflight (CPU)
+    GPU phases (never overlap Whisper, Ollama, and Forge checkpoint):
+      0 preflight (CPU): Ollama, Whisper, OpenRouter key, Forge start + unload
       1 captions for all videos (no GPU)
       2 queued Whisper, then unload Whisper
       3 summarize (Ollama)
       3b X desk tweets (twitterapi.io + Ollama)
       3c digest (Ollama; skipped when newly_summarized < 1)
-      4 cleaned brief (OpenRouter, prompts/daily_brief.txt → pptx)
+      4 unload Ollama → cleaned brief (OpenRouter JSON + local Forge images → pptx)
       5 Telegram + token CSV (CPU; CSV flushed in main)
     """
     reset_usage()
@@ -193,6 +200,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         raise CleanedBriefError(
             "OPENROUTER_API_KEY isn't set. The cleaned brief is the file Telegram sends."
         )
+    log(f"Forge: {ensure_forge_running()}")
     ns = _summarizer_args(content_day, no_telegram=True)
     ns.model = default_model()
     yts.MAX_RETRIES = max(0, int(ns.max_retries))
@@ -236,7 +244,8 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
     _md_path, docx_path = result
     log(f"Digest kept local (not sent to Telegram): {_md_path.name} + {docx_path.name}")
 
-    log(f"Phase 4: cleaned brief from {docx_path.name} (OpenRouter) ...")
+    log(f"Phase 4: unload Ollama, then cleaned brief from {docx_path.name} ...")
+    log(unload_ollama_model(ns.model))
     t_brief = time.perf_counter()
     out = run_cleaned_brief(docx_path, date_iso=content_day.isoformat())
     log(f"Phase 4 cleaned brief wall {time.perf_counter() - t_brief:.1f}s")

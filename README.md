@@ -153,7 +153,7 @@ Does **not** change the scheduled time. Already-saved videos are skipped (no ful
 
 ### Token usage CSV
 
-`d:\CR_workflow\token_usage.csv` — one row per IST content day. Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. A second run on the same IST day **adds** tokens into that row. Counts come from Ollama `prompt_eval_count` / `eval_count` and OpenRouter `usage.*` (cleaned brief and any fallback). Local Ollama **usd_est delta is 0**. OpenRouter calls use list prices (`OPENROUTER_PRICE_IN_PER_M` / `OPENROUTER_PRICE_OUT_PER_M`). Whisper is not logged.
+`d:\CR_workflow\token_usage.csv` — one row per IST content day. Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. A second run on the same IST day **adds** tokens into that row. Counts come from Ollama `prompt_eval_count` / `eval_count` and OpenRouter `usage.*` (cleaned brief and any fallback). Local Ollama **usd_est delta is 0**. OpenRouter calls use per-slug list prices (cleaned brief default `qwen/qwen3.5-flash-02-23`); unknown slugs fall back to `OPENROUTER_PRICE_*`. Local Forge images are free and not logged. Whisper is not logged.
 
 ```powershell
 .\.venv\Scripts\python.exe test_token_usage.py

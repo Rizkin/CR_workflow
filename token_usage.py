@@ -5,12 +5,12 @@ i.e. yesterday IST). A second run on the same content day ADDS tokens into that 
 
 CSV columns stay: date,prompt_tokens,completion_tokens,total_tokens,usd_est,model.
 
-- OpenRouter: usage.prompt_tokens / usage.completion_tokens; USD = tokens × list price.
+- OpenRouter: usage.prompt_tokens / usage.completion_tokens; USD = tokens ×
+  the list price for that model slug (see MODEL_PRICES). Unknown slugs fall
+  back to OPENROUTER_PRICE_IN_PER_M / OPENROUTER_PRICE_OUT_PER_M (Haiku 5.5).
 - Ollama: prompt_eval_count / eval_count; usd_est delta is 0 (local).
-Default anthropic/claude-haiku-5.5 list (OpenRouter, October 2026):
-  $0.10 per million input tokens, $0.50 per million output tokens.
-Override with OPENROUTER_PRICE_IN_PER_M / OPENROUTER_PRICE_OUT_PER_M so prices can
-be updated without code changes. Whisper (local / Groq / OpenRouter STT) is not logged.
+- Free OpenRouter slugs (`:free`, `openrouter/free`) record $0.
+Whisper (local / Groq / OpenRouter STT) and local Forge images are not logged.
 """
 
 from __future__ import annotations
@@ -35,10 +35,23 @@ except ZoneInfoNotFoundError:
 # 1 means the 7:00 a.m. run reaches back to midnight one day before this morning's midnight.
 DEFAULT_LOOKBACK_DAYS = 1
 
-# OpenRouter list prices (USD per 1M tokens) for anthropic/claude-haiku-5.5 as of October 2026.
-# https://openrouter.ai/anthropic/claude-haiku-5.5 — update via env if the listing changes.
+# Fallback list prices (USD per 1M tokens) for unknown OpenRouter slugs — Haiku 5.5.
+# https://openrouter.ai/anthropic/claude-haiku-5.5
 DEFAULT_PRICE_IN_PER_M = 0.10
 DEFAULT_PRICE_OUT_PER_M = 0.50
+
+# Known OpenRouter list prices (USD per 1M tokens), October 2026.
+MODEL_PRICES: dict[str, tuple[float, float]] = {
+    "anthropic/claude-haiku-5.5": (0.10, 0.50),
+    "anthropic/claude-haiku-4.5": (0.10, 0.50),
+    "qwen/qwen3.5-flash-02-23": (0.065, 0.26),
+    "z-ai/glm-4.7-flash": (0.06, 0.40),
+    "qwen/qwen3-32b": (0.08, 0.28),
+    "deepseek/deepseek-v4.1-flash": (0.15, 0.60),
+    "moonshotai/kimi-k3": (0.446, 14.90),
+    "moonshotai/kimi-k2.5": (0.49, 2.50),
+    "openrouter/free": (0.0, 0.0),
+}
 
 CSV_COLUMNS = [
     "date",
@@ -56,11 +69,12 @@ _prompt = 0
 _completion = 0
 _billable_prompt = 0
 _billable_completion = 0
+_billable_usd = 0.0
 _models: list[str] = []
 
 
 def prices_per_million() -> tuple[float, float]:
-    """Current USD per 1M prompt / completion tokens (env overrides, else Haiku 5.5 list)."""
+    """Env overrides, else Haiku 5.5 list — used only for unknown model slugs."""
     return (
         _env_float("OPENROUTER_PRICE_IN_PER_M", DEFAULT_PRICE_IN_PER_M),
         _env_float("OPENROUTER_PRICE_OUT_PER_M", DEFAULT_PRICE_OUT_PER_M),
@@ -77,8 +91,20 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def usd_est(prompt_tokens: int, completion_tokens: int) -> float:
-    pin, pout = prices_per_million()
+def prices_for_model(model: str = "") -> tuple[float, float]:
+    """USD per 1M prompt / completion for a model slug."""
+    slug = (model or "").strip()
+    if not slug:
+        return prices_per_million()
+    if slug.endswith(":free") or slug == "openrouter/free":
+        return 0.0, 0.0
+    if slug in MODEL_PRICES:
+        return MODEL_PRICES[slug]
+    return prices_per_million()
+
+
+def usd_est(prompt_tokens: int, completion_tokens: int, model: str = "") -> float:
+    pin, pout = prices_for_model(model) if (model or "").strip() else prices_per_million()
     return (prompt_tokens / 1_000_000.0) * pin + (completion_tokens / 1_000_000.0) * pout
 
 
@@ -157,11 +183,12 @@ def in_ist_window(dt: datetime, start: datetime, end: datetime) -> str:
 
 
 def reset_usage() -> None:
-    global _prompt, _completion, _billable_prompt, _billable_completion, _models
+    global _prompt, _completion, _billable_prompt, _billable_completion, _billable_usd, _models
     _prompt = 0
     _completion = 0
     _billable_prompt = 0
     _billable_completion = 0
+    _billable_usd = 0.0
     _models = []
 
 
@@ -204,7 +231,7 @@ def parse_usage_counts(data: dict, backend: str = "") -> tuple[int, int]:
 
 def record_llm_usage(data: dict, model: str = "", *, backend: str = "") -> None:
     """Accumulate prompt/completion tokens. Ollama counts toward totals but not USD."""
-    global _prompt, _completion, _billable_prompt, _billable_completion
+    global _prompt, _completion, _billable_prompt, _billable_completion, _billable_usd
     kind = (backend or "").strip().lower()
     if not kind:
         if isinstance(data, dict) and ("prompt_eval_count" in data or "eval_count" in data):
@@ -216,10 +243,11 @@ def record_llm_usage(data: dict, model: str = "", *, backend: str = "") -> None:
         return
     _prompt += prompt
     _completion += completion
+    m = (model or "").strip()
     if kind != "ollama":
         _billable_prompt += prompt
         _billable_completion += completion
-    m = (model or "").strip()
+        _billable_usd += usd_est(prompt, completion, model=m)
     if m and m not in _models:
         _models.append(m)
 
@@ -318,5 +346,5 @@ def flush_usage_to_csv(
         prompt_delta=prompt,
         completion_delta=completion,
         model=model,
-        usd_delta=usd_est(_billable_prompt, _billable_completion),
+        usd_delta=_billable_usd,
     )

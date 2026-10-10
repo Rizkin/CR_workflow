@@ -2,13 +2,15 @@
 """Digest .docx → cleaned-YYYY-MM-DD.pptx.
 
 The writing rules live in prompts/daily_brief.txt. This module asks
-OpenRouter (Claude Haiku 5.5) for JSON, drops proper names that are not in
-the digest, and draws the deck: white slides, navy titles, one electric-blue
-accent per item, and a quiet gray highlight on figures the model added.
+OpenRouter (Qwen3.5 Flash by default) for JSON, drops proper names that are
+not in the digest, draws a navy/accent deck, and optionally places one local
+Forge image per item. A failed model call or a down Forge never blocks the
+file — Telegram still gets a pptx.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -27,11 +29,12 @@ from brief_core import (
     parse_digest_docx,
     strip_metadata_from_text,
 )
+from forge_client import forge_image
 from llm_client import LlmError, openrouter_chat
 
 ROOT = Path(__file__).resolve().parent
 PROMPT_PATH = ROOT / "prompts" / "daily_brief.txt"
-CLEANED_MODEL = os.getenv("CLEANED_BRIEF_MODEL", "anthropic/claude-haiku-5.5").strip()
+CLEANED_MODEL = os.getenv("CLEANED_BRIEF_MODEL", "qwen/qwen3.5-flash-02-23").strip()
 
 NAVY = RGBColor(0x05, 0x1C, 0x2C)
 ACCENT = "00A3E0"
@@ -40,13 +43,19 @@ BODY = RGBColor(0x1C, 0x28, 0x30)
 MUTED = RGBColor(0x5C, 0x6B, 0x73)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 SHADE = "E8ECF0"
-SO_WHAT_FILL = RGBColor(0xF7, 0xF9, 0xFB)
+SO_WHAT_FILL = RGBColor(0xCC, 0xEC, 0xF7)
 
 TITLE_FONT = "Georgia"
 BODY_FONT = "Calibri"
 
 SLIDE_W = Inches(13.333)
 SLIDE_H = Inches(7.5)
+
+_NUM_RE = re.compile(
+    r"(?:\$[\d,.]+(?:-\d[\d,.]*)?(?:/[A-Za-z]+)?|"
+    r"\+\$[\d,.]+(?:-\d[\d,.]*)?(?:/[A-Za-z]+)?|"
+    r"~?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?%)"
+)
 
 
 class CleanedBriefError(BriefError):
@@ -112,13 +121,24 @@ def _keep_grounded(text: str, corpus: str) -> str:
     return cleaned
 
 
+def _auto_accent(so_what: list[str]) -> str:
+    for line in so_what:
+        match = _NUM_RE.search(line)
+        if match:
+            return match.group(0)
+    return ""
+
+
 def normalize_deck(payload: dict, corpus: str) -> dict:
-    """Drop invented names. Keep model-added ranges for quiet shading."""
+    """Drop invented names. Keep model-added ranges for quiet shading.
+
+    Empty survivors return items=[] (caller falls back to the digest sections).
+    """
     if not isinstance(payload, dict):
         raise CleanedBriefError("Model JSON was not an object.")
     items_in = payload.get("items")
     if not isinstance(items_in, list) or not items_in:
-        raise CleanedBriefError("Model JSON had no items.")
+        return {"governing_thought": "", "items": []}
     items: list[dict] = []
     for raw in items_in:
         if not isinstance(raw, dict):
@@ -172,7 +192,7 @@ def normalize_deck(payload: dict, corpus: str) -> dict:
         accent = " ".join(str(raw.get("accent_phrase") or "").split())
         joined_so = " ".join(so_what)
         if not accent or accent not in joined_so or not names_grounded(accent, corpus):
-            accent = ""
+            accent = _auto_accent(so_what)
         items.append(
             {
                 "action_title": title,
@@ -185,14 +205,13 @@ def normalize_deck(payload: dict, corpus: str) -> dict:
                 "confidence": confidence,
                 "watch": watch,
                 "source": source,
+                "image_bytes": None,
             }
         )
-    if not items:
-        raise CleanedBriefError("No items survived name checks against the digest.")
     thought = _keep_grounded(_clip_words(str(payload.get("governing_thought") or ""), 40), corpus)
-    if not thought:
+    if not thought and items:
         thought = items[0]["action_title"]
-    return {"governing_thought": thought, "items": items}
+    return {"governing_thought": thought or "", "items": items}
 
 
 def parse_model_json(raw: str) -> dict:
@@ -232,6 +251,52 @@ def _digest_prompt(parsed, date_iso: str) -> str:
         blocks.append(f"SOURCE: {section.name}\n{body}")
     blocks.append("Write the daily brief from this digest only.")
     return "\n\n".join(blocks)
+
+
+def fallback_deck(parsed) -> dict:
+    """One slide per digest section when the model call or grounding yields nothing."""
+    items: list[dict] = []
+    for section in parsed.sections:
+        body = strip_metadata_from_text(section.raw_text) or section.raw_text or ""
+        lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+        name = (section.name or "Digest section").strip()
+        title = _clip_words(name, 20) or "Digest section"
+        bluf = _clip_words(lines[0] if lines else name, 40)
+        facts = [_clip_words(ln, 24) for ln in lines[1:5]]
+        so = [_clip_words(lines[0], 24)] if lines else [f"See the {name} section in the digest."]
+        items.append(
+            {
+                "action_title": title,
+                "bluf": bluf,
+                "key_facts": facts,
+                "drivers": [],
+                "so_what": so,
+                "accent_phrase": _auto_accent(so),
+                "shaded_phrases": [],
+                "confidence": "",
+                "watch": [],
+                "source": name,
+                "image_bytes": None,
+            }
+        )
+    if not items:
+        tldr = (parsed.tldr or "").strip() or "Daily digest"
+        items.append(
+            {
+                "action_title": _clip_words(tldr, 20),
+                "bluf": _clip_words(tldr, 40),
+                "key_facts": [],
+                "drivers": [],
+                "so_what": [_clip_words(tldr, 24)],
+                "accent_phrase": "",
+                "shaded_phrases": [],
+                "confidence": "",
+                "watch": [],
+                "source": "Digest",
+                "image_bytes": None,
+            }
+        )
+    return {"governing_thought": items[0]["action_title"], "items": items}
 
 
 def _set_run_font(run, name: str, size: Pt, color: RGBColor, *, bold: bool = False) -> None:
@@ -328,6 +393,19 @@ def _white_slide(prs: Presentation):
     return slide
 
 
+def _rect(slide, left, top, width, height, *, fill: RGBColor, line: RGBColor | None = None, line_pt: float = 0):
+    shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, left, top, width, height)
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = fill
+    if line is None:
+        shape.line.fill.background()
+    else:
+        shape.line.color.rgb = line
+        shape.line.width = Pt(line_pt)
+    shape.shadow.inherit = False
+    return shape
+
+
 def _box(slide, left, top, width, height):
     shape = slide.shapes.add_textbox(left, top, width, height)
     frame = shape.text_frame
@@ -369,12 +447,18 @@ def _fill_frame(frame, lines: list[tuple[str, dict, bool]], *, accent: str, shad
         )
 
 
-def _label_style() -> dict:
-    return {"font": BODY_FONT, "size": Pt(12), "color": NAVY, "bold": True}
+def _label_style(*, color: RGBColor | None = None) -> dict:
+    return {"font": BODY_FONT, "size": Pt(12), "color": color or NAVY, "bold": True}
 
 
-def _body_style() -> dict:
-    return {"font": BODY_FONT, "size": Pt(13), "color": BODY, "bold": False}
+def _body_style(*, color: RGBColor | None = None) -> dict:
+    return {"font": BODY_FONT, "size": Pt(13), "color": color or BODY, "bold": False}
+
+
+def _attach_images(deck: dict) -> None:
+    for item in deck["items"]:
+        png = forge_image(item.get("action_title") or "")
+        item["image_bytes"] = png
 
 
 def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
@@ -383,58 +467,98 @@ def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
     prs.slide_height = SLIDE_H
     prs.core_properties.title = f"Cleaned brief {date_iso}"
     margin = Inches(0.55)
-    width = SLIDE_W - margin * 2
+    rail_w = Inches(0.12)
 
     cover = _white_slide(prs)
-    cover_frame = _box(cover, margin, Inches(0.42), width, Inches(6.6))
-    headlines = [(date_iso, {"font": BODY_FONT, "size": Pt(14), "color": NAVY, "bold": False}, False)]
-    headlines.append(
-        (deck["governing_thought"], {"font": TITLE_FONT, "size": Pt(28), "color": NAVY, "bold": True}, False)
-    )
-    for item in deck["items"]:
-        headlines.append((item["action_title"], {"font": BODY_FONT, "size": Pt(16), "color": NAVY, "bold": False}, False))
-    _fill_frame(cover_frame, headlines, accent="", shaded=[], accent_state={"used": False})
+    _rect(cover, Inches(0), Inches(0), SLIDE_W, Inches(2.4), fill=NAVY)
+    _rect(cover, Inches(0), Inches(0), rail_w, SLIDE_H, fill=ACCENT_RGB)
+    cover_frame = _box(cover, margin, Inches(0.45), SLIDE_W - margin * 2, Inches(1.7))
+    cover_lines = [
+        (date_iso, {"font": BODY_FONT, "size": Pt(14), "color": WHITE, "bold": False}, False),
+        (
+            deck["governing_thought"],
+            {"font": TITLE_FONT, "size": Pt(28), "color": WHITE, "bold": True},
+            False,
+        ),
+    ]
+    _fill_frame(cover_frame, cover_lines, accent="", shaded=[], accent_state={"used": False})
+    list_frame = _box(cover, margin, Inches(2.7), SLIDE_W - margin * 2, Inches(4.4))
+    headlines = [
+        (item["action_title"], {"font": BODY_FONT, "size": Pt(16), "color": NAVY, "bold": False}, False)
+        for item in deck["items"]
+    ]
+    _fill_frame(list_frame, headlines, accent="", shaded=[], accent_state={"used": False})
 
     for item in deck["items"]:
         slide = _white_slide(prs)
+        _rect(slide, Inches(0), Inches(0), rail_w, SLIDE_H, fill=ACCENT_RGB)
+        _rect(slide, Inches(0), Inches(0), SLIDE_W, Inches(1.85), fill=NAVY)
         accent = item["accent_phrase"]
         shaded = item["shaded_phrases"]
         accent_state = {"used": False}
-        title_frame = _box(slide, margin, Inches(0.28), width, Inches(0.95))
+        image_bytes = item.get("image_bytes")
+        text_right = SLIDE_W - margin
+        img_left = None
+        if image_bytes:
+            img_w = Inches(3.4)
+            img_left = SLIDE_W - margin - img_w
+            text_right = img_left - Inches(0.2)
+        text_width = text_right - margin
+
+        title_frame = _box(slide, margin, Inches(0.22), text_width, Inches(1.0))
         _fill_frame(
             title_frame,
-            [(item["action_title"], {"font": TITLE_FONT, "size": Pt(22), "color": NAVY, "bold": True}, False)],
+            [(item["action_title"], {"font": TITLE_FONT, "size": Pt(22), "color": WHITE, "bold": True}, False)],
             accent=accent,
             shaded=shaded,
             accent_state=accent_state,
         )
-        bluf_frame = _box(slide, margin, Inches(1.25), width, Inches(0.7))
+        bluf_frame = _box(slide, margin, Inches(1.15), text_width, Inches(0.55))
         _fill_frame(
             bluf_frame,
-            [(item["bluf"], {"font": BODY_FONT, "size": Pt(15), "color": NAVY, "bold": False}, False)],
+            [(item["bluf"], {"font": BODY_FONT, "size": Pt(14), "color": WHITE, "bold": False}, False)],
             accent=accent,
             shaded=shaded,
             accent_state=accent_state,
         )
-        col_w = Inches(6.0)
+
+        if image_bytes and img_left is not None:
+            try:
+                slide.shapes.add_picture(
+                    io.BytesIO(image_bytes),
+                    img_left,
+                    Inches(2.05),
+                    width=Inches(3.4),
+                    height=Inches(3.4),
+                )
+            except Exception:
+                image_bytes = None
+                text_width = SLIDE_W - margin * 2
+
+        col_w = text_width * 0.5 - Inches(0.1)
         gap = Inches(0.2)
-        facts = _box(slide, margin, Inches(2.05), col_w, Inches(2.55))
+        facts = _box(slide, margin, Inches(2.05), col_w, Inches(2.4))
         fact_lines = [("Key facts", _label_style(), False)]
         fact_lines.extend((f"• {line}", _body_style(), False) for line in item["key_facts"])
         _fill_frame(facts, fact_lines, accent=accent, shaded=shaded, accent_state=accent_state)
-        drivers = _box(slide, margin + col_w + gap, Inches(2.05), width - col_w - gap, Inches(2.55))
+        drivers = _box(slide, margin + col_w + gap, Inches(2.05), col_w, Inches(2.4))
         driver_lines = [("Drivers and constraints", _label_style(), False)]
         driver_lines.extend((f"• {line}", _body_style(), False) for line in item["drivers"])
         _fill_frame(drivers, driver_lines, accent=accent, shaded=shaded, accent_state=accent_state)
 
-        box_top = Inches(4.7)
-        box_height = Inches(1.45)
-        shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, margin, box_top, width, box_height)
-        shape.fill.solid()
-        shape.fill.fore_color.rgb = SO_WHAT_FILL
-        shape.line.color.rgb = NAVY
-        shape.line.width = Pt(1.25)
-        shape.shadow.inherit = False
+        box_top = Inches(4.55)
+        box_height = Inches(1.5)
+        so_width = text_width if image_bytes else SLIDE_W - margin * 2
+        shape = _rect(
+            slide,
+            margin,
+            box_top,
+            so_width,
+            box_height,
+            fill=SO_WHAT_FILL,
+            line=ACCENT_RGB,
+            line_pt=2.0,
+        )
         so_frame = shape.text_frame
         so_frame.clear()
         so_frame.word_wrap = True
@@ -444,21 +568,31 @@ def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
         so_frame.margin_top = Inches(0.06)
         so_frame.margin_bottom = Inches(0.04)
         so_frame.vertical_anchor = MSO_ANCHOR.TOP
-        so_lines = [("So what", _label_style(), False)]
+        so_lines = [("So what", _label_style(color=NAVY), False)]
         so_lines.extend((f"• {line}", _body_style(), True) for line in item["so_what"])
         _fill_frame(so_frame, so_lines, accent=accent, shaded=shaded, accent_state=accent_state)
 
-        foot = _box(slide, margin, Inches(6.25), width, Inches(1.05))
+        foot = _box(slide, margin, Inches(6.2), SLIDE_W - margin * 2, Inches(1.1))
         foot_lines = []
         if item["confidence"]:
-            foot_lines.append((item["confidence"], {"font": BODY_FONT, "size": Pt(12), "color": MUTED, "bold": False}, False))
+            foot_lines.append(
+                (item["confidence"], {"font": BODY_FONT, "size": Pt(12), "color": MUTED, "bold": False}, False)
+            )
         if item["watch"]:
             foot_lines.append(
-                ("Watch: " + "  ·  ".join(item["watch"]), {"font": BODY_FONT, "size": Pt(12), "color": NAVY, "bold": False}, False)
+                (
+                    "Watch: " + "  ·  ".join(item["watch"]),
+                    {"font": BODY_FONT, "size": Pt(12), "color": NAVY, "bold": False},
+                    False,
+                )
             )
         if item["source"]:
             foot_lines.append(
-                (f"Source: {item['source']}", {"font": BODY_FONT, "size": Pt(11), "color": MUTED, "bold": False}, False)
+                (
+                    f"Source: {item['source']}",
+                    {"font": BODY_FONT, "size": Pt(11), "color": MUTED, "bold": False},
+                    False,
+                )
             )
         _fill_frame(foot, foot_lines, accent=accent, shaded=shaded, accent_state=accent_state)
 
@@ -467,27 +601,40 @@ def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
     return path
 
 
-def run_cleaned_brief(digest_path: Path, *, date_iso: str | None = None, output: Path | None = None) -> Path:
+def run_cleaned_brief(
+    digest_path: Path,
+    *,
+    date_iso: str | None = None,
+    output: Path | None = None,
+    with_images: bool = True,
+) -> Path:
     parsed = parse_digest_docx(digest_path)
     day = date_iso or parsed.date_iso
     corpus = _digest_corpus(parsed)
     if not corpus.strip():
         raise CleanedBriefError(f"Digest has no text to brief: {digest_path}")
-    system = load_prompt()
+    dest = output or cleaned_output_path(digest_path, day)
+    deck: dict | None = None
     try:
+        system = load_prompt()
         raw = openrouter_chat(
             system,
             _digest_prompt(parsed, day),
-            model=CLEANED_MODEL or "anthropic/claude-haiku-5.5",
+            model=CLEANED_MODEL or "qwen/qwen3.5-flash-02-23",
             max_tokens=8000,
             temperature=0.2,
             json_mode=True,
             reasoning_effort="none",
         )
-    except LlmError as e:
-        raise CleanedBriefError(str(e)) from e
-    deck = normalize_deck(parse_model_json(raw), corpus)
-    dest = output or cleaned_output_path(digest_path, day)
+        deck = normalize_deck(parse_model_json(raw), corpus)
+        if not deck.get("items"):
+            print("[cleaned-brief] warning: no items survived name checks; using digest sections")
+            deck = fallback_deck(parsed)
+    except (CleanedBriefError, BriefError, LlmError, json.JSONDecodeError, TypeError, ValueError) as e:
+        print(f"[cleaned-brief] warning: model path failed ({e}); using digest sections")
+        deck = fallback_deck(parsed)
+    if with_images:
+        _attach_images(deck)
     return render_pptx(deck, day, dest)
 
 
@@ -499,10 +646,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-o", "--output", type=Path, default=None)
     parser.add_argument("--date", default=None, metavar="YYYY-MM-DD")
     parser.add_argument("--telegram", action="store_true")
+    parser.add_argument("--no-images", action="store_true", help="Skip local Forge images")
     args = parser.parse_args(argv)
     docx = args.docx.expanduser()
     try:
-        out = run_cleaned_brief(docx, date_iso=args.date, output=args.output)
+        out = run_cleaned_brief(
+            docx,
+            date_iso=args.date,
+            output=args.output,
+            with_images=not args.no_images,
+        )
     except (CleanedBriefError, BriefError) as e:
         print(str(e))
         return 1

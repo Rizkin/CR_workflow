@@ -1,0 +1,146 @@
+"""Local Stable Diffusion Forge (WebUI) client for one image per brief item.
+
+Forge lives outside this repo at FORGE_BAT (default
+D:\\stable-diffusion-webui-forge\\webui-user.bat). This module only calls the
+local API. A down server or a failed image never raises — callers get None /
+a warning string and still write the pptx.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+
+FORGE_URL = (os.getenv("FORGE_URL") or "http://127.0.0.1:7860").strip().rstrip("/")
+FORGE_BAT = (os.getenv("FORGE_BAT") or r"D:\stable-diffusion-webui-forge\webui-user.bat").strip()
+FORGE_WAIT_SECONDS = int(os.getenv("FORGE_WAIT_SECONDS") or "180")
+FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "90")
+
+STYLE_SUFFIX = (
+    "editorial photograph, clean composition, no text, no watermark, "
+    "no logo, no named person, no face close-up"
+)
+NEGATIVE_PROMPT = (
+    "text, watermark, logo, caption, title, words, letters, signature, "
+    "portrait, face, celebrity, named person, blurry, low quality"
+)
+
+
+def forge_reachable(*, timeout: float = 5.0) -> bool:
+    try:
+        r = requests.get(f"{FORGE_URL}/sdapi/v1/sd-models", timeout=timeout)
+    except requests.RequestException:
+        return False
+    return bool(r.ok)
+
+
+def unload_checkpoint() -> bool:
+    try:
+        r = requests.post(f"{FORGE_URL}/sdapi/v1/unload-checkpoint", timeout=30)
+    except requests.RequestException:
+        return False
+    return bool(r.ok)
+
+
+def _start_forge_process() -> str | None:
+    """Start FORGE_BAT. Returns an error string, or None on launch."""
+    bat = Path(FORGE_BAT).expanduser()
+    if not bat.is_file():
+        return f"FORGE_BAT not found: {bat}"
+    if sys.platform != "win32":
+        return f"Forge start is Windows-only (platform={sys.platform})"
+    try:
+        subprocess.Popen(
+            ["cmd", "/c", str(bat.name)],
+            cwd=str(bat.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+    except OSError as e:
+        return f"could not start Forge: {type(e).__name__}"
+    return None
+
+
+def ensure_forge_running() -> str:
+    """Phase 0: probe, start the bat if down, wait, unload the checkpoint.
+
+    Never raises. Missing bat / port never opens → warning string; job continues.
+    """
+    if forge_reachable():
+        if unload_checkpoint():
+            return f"Forge up at {FORGE_URL}; checkpoint unloaded"
+        return f"Forge up at {FORGE_URL}; unload-checkpoint failed (continuing)"
+
+    err = _start_forge_process()
+    if err:
+        return f"Forge unavailable ({err}); slides will ship without images"
+
+    deadline = time.monotonic() + max(15, FORGE_WAIT_SECONDS)
+    while time.monotonic() < deadline:
+        if forge_reachable():
+            if unload_checkpoint():
+                return f"Forge started at {FORGE_URL}; checkpoint unloaded"
+            return f"Forge started at {FORGE_URL}; unload-checkpoint failed (continuing)"
+        time.sleep(3)
+    return (
+        f"Forge did not answer at {FORGE_URL} within {FORGE_WAIT_SECONDS}s; "
+        "slides will ship without images"
+    )
+
+
+def forge_image(prompt: str) -> bytes | None:
+    """One 512×512 txt2img. Returns PNG bytes or None. Never raises."""
+    title = " ".join((prompt or "").split())
+    if not title:
+        return None
+    if not forge_reachable(timeout=3.0):
+        return None
+    payload = {
+        "prompt": f"{title}, {STYLE_SUFFIX}",
+        "negative_prompt": NEGATIVE_PROMPT,
+        "steps": 20,
+        "width": 512,
+        "height": 512,
+        "batch_size": 1,
+        "n_iter": 1,
+        "cfg_scale": 7,
+        "sampler_name": "Euler a",
+    }
+    try:
+        r = requests.post(
+            f"{FORGE_URL}/sdapi/v1/txt2img",
+            json=payload,
+            timeout=max(30, FORGE_IMAGE_TIMEOUT),
+        )
+    except requests.RequestException:
+        return None
+    if not r.ok:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    images = data.get("images") if isinstance(data, dict) else None
+    if not isinstance(images, list) or not images:
+        return None
+    raw = images[0]
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    # Some servers prefix with data:image/png;base64,
+    if "," in raw[:40]:
+        raw = raw.split(",", 1)[1]
+    try:
+        return base64.b64decode(raw)
+    except (ValueError, TypeError):
+        return None

@@ -20,6 +20,7 @@ from token_usage import (
     ist_morning_log_stamp,
     ist_yesterday_window,
     parse_usage_counts,
+    prices_for_model,
     record_llm_usage,
     record_openrouter_usage,
     reset_usage,
@@ -135,6 +136,23 @@ class UsdAndCsvTests(unittest.TestCase):
         self.assertAlmostEqual(usd_est(1_000_000, 0), 0.10)
         self.assertAlmostEqual(usd_est(0, 1_000_000), 0.50)
         self.assertAlmostEqual(usd_est(1000, 200), 0.0002)
+
+    def test_qwen_flash_and_free_slug_prices(self) -> None:
+        self.assertEqual(prices_for_model("qwen/qwen3.5-flash-02-23"), (0.065, 0.26))
+        self.assertAlmostEqual(usd_est(1_000_000, 0, model="qwen/qwen3.5-flash-02-23"), 0.065)
+        self.assertAlmostEqual(usd_est(0, 1_000_000, model="qwen/qwen3.5-flash-02-23"), 0.26)
+        self.assertEqual(prices_for_model("openrouter/free"), (0.0, 0.0))
+        self.assertEqual(prices_for_model("nvidia/nemotron-3-ultra-550b-a55b:free"), (0.0, 0.0))
+        reset_usage()
+        record_openrouter_usage(
+            {"usage": {"prompt_tokens": 1_000_000, "completion_tokens": 0}},
+            model="qwen/qwen3.5-flash-02-23",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token_usage.csv"
+            row = flush_usage_to_csv(date(2026, 10, 9), csv_path=path)
+            self.assertEqual(row["usd_est"], "0.065000")
+        reset_usage()
 
     def test_upsert_adds_on_same_ist_day(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

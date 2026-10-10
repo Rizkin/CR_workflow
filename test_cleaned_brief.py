@@ -1,7 +1,8 @@
-"""Cleaned brief: prompt file, name grounding, and slide styling. No network."""
+"""Cleaned brief: prompt file, name grounding, slide styling, Forge skip. No network."""
 
 from __future__ import annotations
 
+import base64
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,11 @@ from docx import Document
 from pptx import Presentation
 
 import cleaned_brief as cb
+
+# 1×1 PNG
+_MINI_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
 
 
 def _digest(path: Path) -> None:
@@ -72,9 +78,30 @@ class PromptAndNormalizeTests(unittest.TestCase):
         self.assertNotIn("~20-30% chance", item["shaded_phrases"])
         self.assertEqual(deck["governing_thought"], item["action_title"])
 
+    def test_normalize_empty_items_returns_empty_not_raise(self) -> None:
+        deck = cb.normalize_deck({"items": []}, "corpus")
+        self.assertEqual(deck["items"], [])
+
+    def test_auto_accent_picks_first_number_when_accent_missing(self) -> None:
+        corpus = "CapitalCosm food prices bond yields"
+        deck = cb.normalize_deck(
+            {
+                "items": [
+                    {
+                        "action_title": "Food prices constrain trade.",
+                        "bluf": "Food prices are the binding constraint.",
+                        "so_what": ["A +$6-10/bbl path is the stress case."],
+                        "source": "CapitalCosm",
+                    }
+                ]
+            },
+            corpus,
+        )
+        self.assertEqual(deck["items"][0]["accent_phrase"], "+$6-10/bbl")
+
 
 class RenderTests(unittest.TestCase):
-    def test_slides_use_navy_titles_one_accent_and_quiet_shade(self) -> None:
+    def test_slides_use_navy_fills_accent_rail_and_shade(self) -> None:
         deck = {
             "governing_thought": "Food prices constrain trade through the Red Sea.",
             "items": [
@@ -89,6 +116,7 @@ class RenderTests(unittest.TestCase):
                     "confidence": "Confidence is moderate if food prices stay high.",
                     "watch": ["Food prices over the next 45 days."],
                     "source": "CapitalCosm",
+                    "image_bytes": None,
                 }
             ],
         }
@@ -98,18 +126,48 @@ class RenderTests(unittest.TestCase):
             prs = Presentation(str(path))
             self.assertEqual(len(prs.slides), 2)
             item = prs.slides[1]._element.xml
-            self.assertEqual(item.lower().count("00a3e0"), 1)
-            self.assertIn("051C2C", item)
+            self.assertGreaterEqual(item.lower().count("00a3e0"), 1)
+            self.assertIn("051c2c", item.lower())
+            self.assertIn("ccecf7", item.lower())
             self.assertIn("Georgia", item)
             self.assertIn("Calibri", item)
             self.assertIn(cb.SHADE, item)
-            text = "\n".join(shape.text_frame.text for shape in prs.slides[1].shapes if shape.has_text_frame)
+            text = "\n".join(
+                shape.text_frame.text for shape in prs.slides[1].shapes if shape.has_text_frame
+            )
             self.assertIn("So what", text)
             self.assertIn("Source: CapitalCosm", text)
             self.assertIn("+$6-10/bbl", text)
             self.assertNotIn("McKinsey", text)
 
-    def test_run_calls_haiku_5_5_with_thinking_off(self) -> None:
+    def test_render_with_image_bytes_still_writes(self) -> None:
+        deck = {
+            "governing_thought": "Food prices constrain trade.",
+            "items": [
+                {
+                    "action_title": "Food prices constrain trade.",
+                    "bluf": "Food prices are the binding constraint.",
+                    "key_facts": ["Bond yields matter."],
+                    "drivers": ["Food prices limit trade."],
+                    "so_what": ["Watch food prices."],
+                    "accent_phrase": "",
+                    "shaded_phrases": [],
+                    "confidence": "",
+                    "watch": [],
+                    "source": "CapitalCosm",
+                    "image_bytes": _MINI_PNG,
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cleaned-2026-10-09.pptx"
+            cb.render_pptx(deck, "2026-10-09", path)
+            self.assertTrue(path.is_file())
+            prs = Presentation(str(path))
+            pics = [s for s in prs.slides[1].shapes if s.shape_type is not None and s.shape_type == 13]
+            self.assertGreaterEqual(len(pics), 1)
+
+    def test_run_calls_qwen_flash_with_thinking_off(self) -> None:
         captured: dict = {}
 
         def fake_chat(system, user, **kwargs):
@@ -136,13 +194,46 @@ class RenderTests(unittest.TestCase):
             digest = Path(tmp) / "digest_20261009.docx"
             _digest(digest)
             with patch.object(cb, "openrouter_chat", fake_chat):
-                out = cb.run_cleaned_brief(digest)
+                with patch.object(cb, "forge_image", return_value=None):
+                    out = cb.run_cleaned_brief(digest, with_images=True)
             self.assertEqual(out.name, "cleaned-2026-10-09.pptx")
             self.assertTrue(out.is_file())
-            self.assertEqual(captured["kwargs"]["model"], "anthropic/claude-haiku-5.5")
+            self.assertEqual(captured["kwargs"]["model"], "qwen/qwen3.5-flash-02-23")
             self.assertEqual(captured["kwargs"]["reasoning_effort"], "none")
+            self.assertNotIn("tools", captured["kwargs"])
             self.assertIn("Alasdair Macleod", captured["user"])
             self.assertIn("Bottom Line Up Front", captured["system"])
+
+    def test_run_falls_back_to_digest_sections_when_model_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = Path(tmp) / "digest_20261009.docx"
+            _digest(digest)
+            with patch.object(cb, "openrouter_chat", side_effect=cb.LlmError("down")):
+                with patch.object(cb, "forge_image", return_value=None):
+                    out = cb.run_cleaned_brief(digest)
+            self.assertTrue(out.is_file())
+            prs = Presentation(str(out))
+            self.assertGreaterEqual(len(prs.slides), 2)
+            text = "\n".join(
+                shape.text_frame.text for shape in prs.slides[1].shapes if shape.has_text_frame
+            )
+            self.assertIn("CapitalCosm", text)
+
+
+class ForgeClientTests(unittest.TestCase):
+    def test_forge_image_returns_none_when_unreachable(self) -> None:
+        import forge_client as fc
+
+        with patch.object(fc, "forge_reachable", return_value=False):
+            self.assertIsNone(fc.forge_image("Food prices constrain trade."))
+
+    def test_ensure_forge_running_warns_when_bat_missing(self) -> None:
+        import forge_client as fc
+
+        with patch.object(fc, "forge_reachable", return_value=False):
+            with patch.object(fc, "FORGE_BAT", r"D:\missing\webui-user.bat"):
+                status = fc.ensure_forge_running()
+        self.assertIn("unavailable", status.lower())
 
 
 if __name__ == "__main__":

@@ -58,14 +58,15 @@ The 7:00 a.m. job lists `channels.txt` with yt-dlp. YouTube may reject a logged-
 
 ## GPU phases (RTX 3050 4GB)
 
-Never run Whisper and Ollama on the GPU at the same time.
+Never run Whisper, Ollama, and the Forge checkpoint on the GPU at the same time.
 
-0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only).
+0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only). Forge: probe `FORGE_URL` (default `http://127.0.0.1:7860`); if down, start `FORGE_BAT` (`D:\stable-diffusion-webui-forge\webui-user.bat`), wait up to 3 minutes, then `POST /sdapi/v1/unload-checkpoint` so the ~2.5GB Realistic Vision weights leave VRAM. A failed Forge start is a warning only — the text deck still sends.
 1. **Captions** — all videos, no GPU.
 2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
-3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1). The cleaned deck is a separate OpenRouter call.
+3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1).
+4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: OpenRouter JSON (default `qwen/qwen3.5-flash-02-23`) + one local Forge 512×512 image per item → `cleaned-YYYY-MM-DD.pptx`. A failed image drops that picture only. Empty/failed JSON falls back to a digest-section deck so Telegram always gets a file.
 
-Keep the Ollama Windows app / `ollama serve` running overnight. Laptop AC + logged-on policy is unchanged.
+Keep the Ollama Windows app / `ollama serve` running overnight. Forge can stay up with the checkpoint unloaded, or the job will cold-start `webui-user.bat` (no `--autolaunch`). Keep numpy at 1.26.2 in the Forge venv. Laptop AC + logged-on policy is unchanged.
 
 On the RTX 3050 Laptop (4GB VRAM), send explicit Ollama `options`: `OLLAMA_NUM_CTX` (default **24576**) and `OLLAMA_NUM_GPU` (default **99** — full offload for qwen3.5:2b). `ollama ps` PROCESSOR % is **VRAM vs RAM**, not a utilization slider and not exactly layer %. Local summaries single-pass up to ~20k words at that ctx. Chat requests set `think: false` by default so Qwen3.5 returns `message.content`. `OLLAMA_THINK=true` is summaries-only; JSON/brief calls always send `think: false` because CoT empties `content` and breaks `format=json`. Empty content with think on retries once with think off.
 
@@ -150,7 +151,13 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 - `OPENROUTER_API_KEY` — required for the cleaned brief (`cleaned-YYYY-MM-DD.pptx`). Also the fallback if Ollama is down or `LLM_BACKEND=openrouter`.
 - `OPENROUTER_MODEL` (optional; default `anthropic/claude-haiku-5.5`)
-- `CLEANED_BRIEF_MODEL` (optional; default `anthropic/claude-haiku-5.5`) — the cleaned `.pptx` only
+- `CLEANED_BRIEF_MODEL` (optional; default `qwen/qwen3.5-flash-02-23`) — the cleaned `.pptx` only ($0.065 / $0.26 per 1M)
+
+**Local Forge images (cleaned brief)**
+
+- `FORGE_URL` (default `http://127.0.0.1:7860`)
+- `FORGE_BAT` (default `D:\stable-diffusion-webui-forge\webui-user.bat`) — Phase 0 starts this when the port is closed
+- `FORGE_WAIT_SECONDS` (default 180), `FORGE_IMAGE_TIMEOUT` (default 90)
 
 **X / twitterapi.io (required for tweet pull)**
 
