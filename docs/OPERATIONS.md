@@ -63,7 +63,7 @@ Never run Whisper and Ollama on the GPU at the same time.
 0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only).
 1. **Captions** — all videos, no GPU.
 2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
-3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1). The cleaned deck is a separate OpenRouter call.
+3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then the digest when that content day already has YouTube summary files. The cleaned deck is a separate OpenRouter call.
 
 Keep the Ollama Windows app / `ollama serve` running overnight. Laptop AC + logged-on policy is unchanged.
 
@@ -98,7 +98,7 @@ Overnight:
 
 ## Empty-day skip
 
-If **zero YouTube videos** are newly summarized (`newly_summarized < 1`): skip digest, skip the cleaned brief, skip the file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping. “No new videos” is success.
+If the content day has **no YouTube summary files** on disk: skip digest, skip the cleaned brief, skip the file send. Exit **0**. Videos already summarized on a previous run still count, so a rerun sends `cleaned-YYYY-MM-DD.pptx`. An X desk file alone does not. Still upsert today’s `token_usage.csv` row. **No** failure ping.
 
 This skip does **not** look at tweets. If YouTube is empty but `tweet_pull` found posts, the job still **writes** `summaries/X desk/YYYYMMDD_tweets.md` and still **skips** digest / brief / Telegram. Tweets alone never open the digest path.
 

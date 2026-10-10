@@ -15,8 +15,8 @@ flowchart TD
   E --> W["Phase 2: Whisper queue then unload"]
   W --> F["Phase 3: Ollama per-video summarize"]
   F --> T["Phase 3b: tweet_pull → summaries/X desk/"]
-  T --> G{Any new YouTube videos?}
-  G -->|no| H["Skip digest, cleaned brief, Telegram file<br/>(X desk file still written if tweets exist)<br/>exit 0 — no failure ping"]
+  T --> G{YouTube summary files for this day?}
+  G -->|no| H["Skip digest, cleaned brief, Telegram file<br/>(already-saved videos still count; tweets alone do not)<br/>exit 0 — no failure ping"]
   G -->|yes| I["Phase 3c: Ollama digest (includes X desk)"]
   I --> J["Phase 4: prompts/daily_brief.txt via OpenRouter"]
   J --> K["summaries/cleaned-YYYY-MM-DD.pptx"]
@@ -74,7 +74,7 @@ Standalone CLI and the daily-run phase after YouTube, before digest. Reads `twee
 
 ### `daily_run.py`
 
-Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI; `OPENROUTER_API_KEY` required). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3** Ollama per-video summarize. **Phase 3b** `tweet_pull` (X desk). **Phase 3c+** digest and the cleaned deck only if `newly_summarized >= 1` from YouTube. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, `cleaned_brief.run_cleaned_brief` reads `prompts/daily_brief.txt`, calls OpenRouter, writes `summaries/cleaned-YYYY-MM-DD.pptx`, and sends **only that file** via Telegram `sendDocument` (can fail the job). `--no-telegram` skips the send.
+Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI; `OPENROUTER_API_KEY` required). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3** Ollama per-video summarize. **Phase 3b** `tweet_pull` (X desk). **Phase 3c+** digest and the cleaned deck when the content day has YouTube summary files on disk, including videos this run skipped as already saved. Tweets alone do not open that path. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, `cleaned_brief.run_cleaned_brief` reads `prompts/daily_brief.txt`, calls OpenRouter, writes `summaries/cleaned-YYYY-MM-DD.pptx`, and sends **only that file** via Telegram `sendDocument` (can fail the job). `--no-telegram` skips the send.
 
 ### `cleaned_brief.py`
 
