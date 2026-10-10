@@ -60,11 +60,11 @@ The 7:00 a.m. job lists `channels.txt` with yt-dlp. YouTube may reject a logged-
 
 Never run Whisper, Ollama, and the Forge checkpoint on the GPU at the same time.
 
-0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only). Forge: probe `FORGE_URL` (default `http://127.0.0.1:7860`) at `/sdapi/v1/sd-models`. A closed port starts `FORGE_BAT` (`D:\stable-diffusion-webui-forge\webui-user.bat`) and waits up to 3 minutes, then `POST /sdapi/v1/unload-checkpoint` so the ~2.5GB Realistic Vision weights leave VRAM. HTTP 404 means the UI is up without `--api`; the job does not start a second Forge. `webui-user.bat` needs `set COMMANDLINE_ARGS=--xformers --always-low-vram --api` (no `--autolaunch`). A failed Forge start is a warning only — the text deck still sends.
+0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only). Forge: probe `FORGE_URL` (default `http://127.0.0.1:7860`) at `/sdapi/v1/sd-models`. A closed port starts `FORGE_BAT` (`D:\stable-diffusion-webui-forge\webui-user.bat`) and waits up to 3 minutes, then `POST /sdapi/v1/unload-checkpoint` so the weights leave VRAM. HTTP 404 means the UI is up without `--api`; the job does not start a second Forge. `webui-user.bat` needs `set COMMANDLINE_ARGS=--xformers --always-low-vram --api` (no `--autolaunch`). A failed Forge start is a warning only — the text brief still sends.
 1. **Captions** — all videos, no GPU.
 2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
 3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1).
-4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: **one Word section per digest video**, using that video’s own title, TL;DR, and key points (not a model rewrite that drops channels). Navy `#051C2C` title bands, accent `#00A3E0` rail and labels, So-what fill `#CCECF7`, quiet gray `#E8ECF0` on estimated phrases. The image step calls Forge again with the checkpoint left loaded and requests one 512×512 stock photo per video (title + BLUF + first fact, Realistic Vision negative prompt). A direct `cleaned_brief.py` run starts `webui-user.bat` itself when port 7860 is closed. A failed image drops that picture only and is logged. Set `CLEANED_BRIEF_ENRICH=1` to let `CLEANED_BRIEF_MODEL` add So-what lines without removing digest text.
+4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: **one Word section per digest video**, using that video’s own title, TL;DR, and key points (not a model rewrite that drops channels). Navy `#051C2C` title bands, accent `#00A3E0` rail and labels, So-what fill `#CCECF7`, quiet gray `#E8ECF0` on estimated phrases. The image step calls Forge again, switches the checkpoint to DreamShaper (`FORGE_CHECKPOINT`, a 1.5 build when both 1.5 and XL are installed), and requests one 512×512 stock photo per video (title + BLUF + first fact, Realistic Vision negative prompt). The DreamShaper `.safetensors` file has to be in `models\Stable-diffusion`. A direct `cleaned_brief.py` run starts `webui-user.bat` itself when port 7860 is closed. A failed image drops that picture only and is logged. Set `CLEANED_BRIEF_ENRICH=1` to let `CLEANED_BRIEF_MODEL` add So-what lines without removing digest text.
 
 Keep the Ollama Windows app / `ollama serve` running overnight. Forge can stay up with the checkpoint unloaded, or the job will cold-start `webui-user.bat`. That bat must include `--api` or the picture step sees HTTP 404 and ships the text deck. Leave `--autolaunch` off. Keep numpy at 1.26.2 in the Forge venv. Laptop AC + logged-on policy is unchanged.
 
@@ -157,7 +157,8 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 - `FORGE_URL` (default `http://127.0.0.1:7860`)
 - `FORGE_BAT` (default `D:\stable-diffusion-webui-forge\webui-user.bat`) — Phase 0 and `cleaned_brief.py` start this when the port is closed. `COMMANDLINE_ARGS` must include `--api`
-- `FORGE_WAIT_SECONDS` (default 180), `FORGE_IMAGE_TIMEOUT` (default 180). The first image reloads the ~2.1GB checkpoint, so the image timeout matches the cold-start wait.
+- `FORGE_CHECKPOINT` (default `dreamshaper`) — substring of the model Forge should load before the first image
+- `FORGE_WAIT_SECONDS` (default 180), `FORGE_IMAGE_TIMEOUT` (default 180). The first image loads the checkpoint, so the image timeout matches the cold-start wait.
 
 **X / twitterapi.io (required for tweet pull)**
 

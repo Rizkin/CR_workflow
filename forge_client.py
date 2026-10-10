@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import subprocess
 import sys
 import time
@@ -24,6 +25,10 @@ FORGE_URL = (os.getenv("FORGE_URL") or "http://127.0.0.1:7860").strip().rstrip("
 FORGE_BAT = (os.getenv("FORGE_BAT") or r"D:\stable-diffusion-webui-forge\webui-user.bat").strip()
 FORGE_WAIT_SECONDS = int(os.getenv("FORGE_WAIT_SECONDS") or "180")
 FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "180")
+# Substring matched against the Forge model list. The file must already be in
+# models\Stable-diffusion. A 1.5 DreamShaper is preferred over an XL build
+# because the brief images are 512×512 on a 4GB card.
+FORGE_CHECKPOINT = (os.getenv("FORGE_CHECKPOINT") or "dreamshaper").strip()
 
 STYLE_SUFFIX = (
     "professional stock photograph, photojournalism, natural daylight, "
@@ -70,6 +75,98 @@ _API_OFF = (
     "webui-user.bat (for example --xformers --always-low-vram --api) and restart Forge. "
     "The brief will ship without images"
 )
+
+
+_checkpoint_ready: str | None = None
+_checkpoint_announced = False
+_checkpoint_message = ""
+
+
+def list_sd_models(*, timeout: float = 15.0) -> list[dict]:
+    try:
+        r = requests.get(f"{FORGE_URL}/sdapi/v1/sd-models", timeout=timeout)
+    except requests.RequestException:
+        return []
+    if not r.ok:
+        return []
+    try:
+        data = r.json()
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [model for model in data if isinstance(model, dict)]
+
+
+def choose_checkpoint(models: list[dict], needle: str | None = None) -> str | None:
+    """Pick the Forge `title` for sd_model_checkpoint. None if nothing matches."""
+    want = (FORGE_CHECKPOINT if needle is None else needle).strip().lower()
+    if not want:
+        return None
+    hits: list[dict] = []
+    for model in models:
+        blob = " ".join(
+            str(model.get(key) or "") for key in ("title", "model_name", "filename")
+        ).lower()
+        if want in blob:
+            hits.append(model)
+    if not hits:
+        return None
+
+    def sort_key(model: dict) -> tuple:
+        blob = " ".join(
+            str(model.get(key) or "") for key in ("title", "model_name", "filename")
+        ).lower()
+        xl = 1 if "xl" in blob else 0
+        nums = [int(n) for n in re.findall(r"\d+", blob)]
+        version = nums[0] if nums else 0
+        return (xl, -version, blob)
+
+    chosen = sorted(hits, key=sort_key)[0]
+    title = str(chosen.get("title") or chosen.get("model_name") or "").strip()
+    return title or None
+
+
+def ensure_dreamshaper() -> str:
+    """Load the DreamShaper checkpoint once. Never raises.
+
+    A missing file does not stop txt2img; Forge keeps whatever is already loaded
+    and the warning says so.
+    """
+    global _checkpoint_ready, _checkpoint_announced, _checkpoint_message
+    if _checkpoint_ready:
+        return f"Forge checkpoint {_checkpoint_ready}"
+    if _checkpoint_announced:
+        return _checkpoint_message
+    models = list_sd_models()
+    title = choose_checkpoint(models)
+    if not title:
+        names = [str(m.get("model_name") or m.get("title") or "").strip() for m in models]
+        shown = ", ".join(name for name in names if name) or "none listed"
+        message = (
+            f"Forge has no checkpoint matching {FORGE_CHECKPOINT!r} "
+            f"(installed: {shown}). Copy the DreamShaper file into "
+            r"models\Stable-diffusion. Images will use the checkpoint already loaded."
+        )
+    else:
+        try:
+            r = requests.post(
+                f"{FORGE_URL}/sdapi/v1/options",
+                json={"sd_model_checkpoint": title},
+                timeout=max(30, FORGE_IMAGE_TIMEOUT),
+            )
+        except requests.RequestException as e:
+            message = f"Forge could not load {title} ({type(e).__name__})"
+        else:
+            if r.ok:
+                _checkpoint_ready = title
+                message = f"Forge checkpoint {title}"
+            else:
+                message = f"Forge could not load {title} (HTTP {r.status_code})"
+    _checkpoint_message = message
+    print(f"[forge] {message}")
+    _checkpoint_announced = True
+    return message
 
 
 def unload_checkpoint() -> bool:
@@ -155,6 +252,7 @@ def forge_image(prompt: str) -> bytes | None:
     if state != "ok":
         print(f"[forge] not reachable at {FORGE_URL}; no image for: {title[:80]}")
         return None
+    ensure_dreamshaper()
     payload = {
         "prompt": f"stock photo of {title}, {STYLE_SUFFIX}",
         "negative_prompt": NEGATIVE_PROMPT,

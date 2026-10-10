@@ -277,8 +277,9 @@ class ForgeClientTests(unittest.TestCase):
             return Resp()
 
         with patch.object(fc, "forge_probe", return_value="ok"):
-            with patch.object(fc.requests, "post", side_effect=post):
-                png = fc.forge_image("Medicare clinic paperwork on a desk")
+            with patch.object(fc, "ensure_dreamshaper", return_value="Forge checkpoint dreamshaper_8.safetensors"):
+                with patch.object(fc.requests, "post", side_effect=post):
+                    png = fc.forge_image("Medicare clinic paperwork on a desk")
         self.assertTrue(png)
         self.assertIn("stock photo of Medicare clinic paperwork", captured["json"]["prompt"])
         self.assertIn("professional stock photograph", captured["json"]["prompt"])
@@ -286,6 +287,85 @@ class ForgeClientTests(unittest.TestCase):
         self.assertTrue(neg.startswith("(deformed iris, deformed pupils"))
         self.assertTrue(neg.endswith("long neck"))
         self.assertNotIn("[", neg)
+
+    def test_choose_checkpoint_prefers_dreamshaper_8_over_xl_and_realistic(self) -> None:
+        import forge_client as fc
+
+        models = [
+            {
+                "title": "Realistic_Vision_V5.1.safetensors [aaa]",
+                "model_name": "Realistic_Vision_V5.1",
+                "filename": "Realistic_Vision_V5.1.safetensors",
+            },
+            {
+                "title": "DreamShaperXL_Turbo.safetensors [bbb]",
+                "model_name": "DreamShaperXL_Turbo",
+                "filename": "DreamShaperXL_Turbo.safetensors",
+            },
+            {
+                "title": "dreamshaper_8.safetensors [ccc]",
+                "model_name": "dreamshaper_8",
+                "filename": r"D:\models\dreamshaper_8.safetensors",
+            },
+            {
+                "title": "dreamshaper_7.safetensors [ddd]",
+                "model_name": "dreamshaper_7",
+                "filename": "dreamshaper_7.safetensors",
+            },
+        ]
+        self.assertEqual(
+            fc.choose_checkpoint(models, "dreamshaper"),
+            "dreamshaper_8.safetensors [ccc]",
+        )
+        self.assertIsNone(fc.choose_checkpoint(models, "missing-model"))
+
+    def test_ensure_dreamshaper_posts_options_once(self) -> None:
+        import forge_client as fc
+
+        fc._checkpoint_ready = None
+        fc._checkpoint_announced = False
+        fc._checkpoint_message = ""
+        models = [
+            {
+                "title": "dreamshaper_8.safetensors [ccc]",
+                "model_name": "dreamshaper_8",
+                "filename": "dreamshaper_8.safetensors",
+            }
+        ]
+        posts: list[dict] = []
+
+        class Resp:
+            ok = True
+            status_code = 200
+
+        def post(url, json, timeout):
+            posts.append(json)
+            return Resp()
+
+        with patch.object(fc, "list_sd_models", return_value=models):
+            with patch.object(fc.requests, "post", side_effect=post):
+                first = fc.ensure_dreamshaper()
+                second = fc.ensure_dreamshaper()
+        self.assertEqual(first, "Forge checkpoint dreamshaper_8.safetensors [ccc]")
+        self.assertEqual(second, first)
+        self.assertEqual(posts, [{"sd_model_checkpoint": "dreamshaper_8.safetensors [ccc]"}])
+        fc._checkpoint_ready = None
+        fc._checkpoint_announced = False
+        fc._checkpoint_message = ""
+
+    def test_missing_dreamshaper_reports_installed_models(self) -> None:
+        import forge_client as fc
+
+        fc._checkpoint_ready = None
+        fc._checkpoint_announced = False
+        fc._checkpoint_message = ""
+        models = [{"title": "Realistic_Vision.safetensors", "model_name": "Realistic_Vision", "filename": "Realistic_Vision.safetensors"}]
+        with patch.object(fc, "list_sd_models", return_value=models):
+            status = fc.ensure_dreamshaper()
+        self.assertIn("no checkpoint matching", status.lower())
+        self.assertIn("Realistic_Vision", status)
+        self.assertIsNone(fc._checkpoint_ready)
+        fc._checkpoint_announced = False
 
     def test_ensure_forge_running_warns_when_bat_missing(self) -> None:
         import forge_client as fc
