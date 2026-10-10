@@ -130,11 +130,11 @@ class IstWindowTests(unittest.TestCase):
 
 class UsdAndCsvTests(unittest.TestCase):
     def test_haiku_list_price_math(self) -> None:
-        self.assertEqual(DEFAULT_PRICE_IN_PER_M, 1.0)
-        self.assertEqual(DEFAULT_PRICE_OUT_PER_M, 5.0)
-        self.assertAlmostEqual(usd_est(1_000_000, 0), 1.0)
-        self.assertAlmostEqual(usd_est(0, 1_000_000), 5.0)
-        self.assertAlmostEqual(usd_est(1000, 200), 0.002)
+        self.assertEqual(DEFAULT_PRICE_IN_PER_M, 0.10)
+        self.assertEqual(DEFAULT_PRICE_OUT_PER_M, 0.50)
+        self.assertAlmostEqual(usd_est(1_000_000, 0), 0.10)
+        self.assertAlmostEqual(usd_est(0, 1_000_000), 0.50)
+        self.assertAlmostEqual(usd_est(1000, 200), 0.0002)
 
     def test_upsert_adds_on_same_ist_day(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,7 +149,7 @@ class UsdAndCsvTests(unittest.TestCase):
             self.assertEqual(first["prompt_tokens"], "1000")
             self.assertEqual(first["completion_tokens"], "200")
             self.assertEqual(first["total_tokens"], "1200")
-            self.assertEqual(first["usd_est"], "0.002000")
+            self.assertEqual(first["usd_est"], "0.000200")
             second = upsert_token_row(
                 path,
                 date_iso="2026-08-25",
@@ -160,7 +160,7 @@ class UsdAndCsvTests(unittest.TestCase):
             self.assertEqual(second["prompt_tokens"], "1500")
             self.assertEqual(second["completion_tokens"], "300")
             self.assertEqual(second["total_tokens"], "1800")
-            self.assertEqual(second["usd_est"], "0.003000")
+            self.assertEqual(second["usd_est"], "0.000300")
             text = path.read_text(encoding="utf-8")
             self.assertEqual(text.count("2026-08-25"), 1)
             self.assertIn("date,prompt_tokens,completion_tokens,total_tokens,usd_est,model", text)

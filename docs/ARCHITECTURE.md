@@ -1,8 +1,8 @@
 # Architecture
 
-CR_workflow turns a small set of YouTube channels and playlists (plus a combined **X desk** tweet file) into one morning analyst note. A Windows Task Scheduler job at **7:00 a.m. India Standard Time** lists uploads from the previous **1 IST calendar day**, writes per-video markdown, pulls in-window originals and quote tweets, builds a **local** daily digest, renders an Obsidian analyst brief, and sends **that one brief file** to Telegram.
+CR_workflow turns a small set of YouTube channels and playlists (plus a combined **X desk** tweet file) into one morning note. A Windows Task Scheduler job at **7:00 a.m. India Standard Time** lists uploads from the previous **1 IST calendar day**, writes per-video markdown, pulls in-window originals and quote tweets, builds a **local** daily digest, renders `summaries/cleaned-YYYY-MM-DD.pptx` from `prompts/daily_brief.txt`, and sends **that one file** to Telegram.
 
-The digest is an intermediate corpus (markdown + Word). It is not delivered. The brief is the desk-regrouped note the user actually reads.
+The digest is an intermediate corpus (markdown + Word). It is not delivered. The cleaned deck is the note the user reads.
 
 ## 7:00 a.m. IST flow
 
@@ -16,10 +16,10 @@ flowchart TD
   W --> F["Phase 3: Ollama per-video summarize"]
   F --> T["Phase 3b: tweet_pull → summaries/X desk/"]
   T --> G{Any new YouTube videos?}
-  G -->|no| H["Skip digest, brief, Telegram file<br/>(X desk file still written if tweets exist)<br/>exit 0 — no failure ping"]
+  G -->|no| H["Skip digest, cleaned brief, Telegram file<br/>(X desk file still written if tweets exist)<br/>exit 0 — no failure ping"]
   G -->|yes| I["Phase 3c: Ollama digest (includes X desk)"]
-  I --> J["Phase 4: brief_core segment/enrich/BLUF"]
-  J --> K["summaries/analyst-brief-YYYY-MM-DD.docx"]
+  I --> J["Phase 4: prompts/daily_brief.txt via OpenRouter"]
+  J --> K["summaries/cleaned-YYYY-MM-DD.pptx"]
   K --> L["One Telegram sendDocument"]
   H --> M["Upsert token_usage.csv"]
   L --> M
@@ -46,7 +46,7 @@ Job-level failure (crash, Ollama/OpenRouter hard error, Telegram send of the bri
 | `error_log.py` | Redaction; `logs/errors.log`; ERROR_LOG stubs / recovered |
 | `channels.txt` | Channel URLs / @handles / playlist URLs (one per line) |
 | `env.example` | `.env` key names (copy to `.env`; never commit secrets) |
-| `summaries/` | Per-video `.md`, `X desk/YYYYMMDD_tweets.md`, `digest_YYYYMMDD.md`/`.docx`, `analyst-brief-YYYY-MM-DD.docx` |
+| `summaries/` | Per-video `.md`, `X desk/YYYYMMDD_tweets.md`, `digest_YYYYMMDD.md`/`.docx`, `cleaned-YYYY-MM-DD.pptx` |
 | `logs/daily_YYYYMMDD.log` | Full job stdout (run-morning IST date) |
 | `logs/errors.log` | Append-only exceptions (tokens redacted) |
 | `docs/` | This file, `OPERATIONS.md`, `ERROR_LOG.md` |
@@ -74,7 +74,11 @@ Standalone CLI and the daily-run phase after YouTube, before digest. Reads `twee
 
 ### `daily_run.py`
 
-Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3** Ollama per-video summarize. **Phase 3b** `tweet_pull` (X desk). **Phase 3c+** digest and brief only if `newly_summarized >= 1` from YouTube. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, runs `brief_core.run_pipeline` and sends **only** the brief via Telegram `sendDocument` (can fail the job). `--no-telegram` skips the send.
+Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI; `OPENROUTER_API_KEY` required). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3** Ollama per-video summarize. **Phase 3b** `tweet_pull` (X desk). **Phase 3c+** digest and the cleaned deck only if `newly_summarized >= 1` from YouTube. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, `cleaned_brief.run_cleaned_brief` reads `prompts/daily_brief.txt`, calls OpenRouter, writes `summaries/cleaned-YYYY-MM-DD.pptx`, and sends **only that file** via Telegram `sendDocument` (can fail the job). `--no-telegram` skips the send.
+
+### `cleaned_brief.py`
+
+`cleaned_brief.py summaries/digest_YYYYMMDD.docx` writes `cleaned-YYYY-MM-DD.pptx`. Does not fetch YouTube. `--telegram` sends that deck. Proper names missing from the digest are dropped. Figures the model adds are marked in `shaded_phrases` and drawn with a gray highlight.
 
 ### `analyst_brief.py`
 
@@ -108,6 +112,6 @@ Ad-hoc `yt_summarize.py --days N` without `--date` / `--ist-yesterday` still use
 
 Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. One row per IST content day. A second run on the same day **adds** tokens into that row. Empty-day runs still upsert (often `0`).
 
-## Why brief-only Telegram
+## Why one Telegram file
 
-The digest is a faithful rollup of per-video TL;DRs, grouped by **source**. The brief regroups by **desk**, ranks a BLUF, and is the single file meant to be read on the phone. Sending both duplicated the day and mixed an intermediate artifact with the product. `daily_run` therefore sends one Telegram `sendDocument` (caption `Analyst brief YYYY-MM-DD`). Failure pings are short **text**, not a second document.
+The digest is a rollup of per-video summaries, grouped by **source**. It stays on disk. `daily_run` sends one Telegram `sendDocument`: `summaries/cleaned-YYYY-MM-DD.pptx` (caption `Cleaned brief YYYY-MM-DD`), written from `prompts/daily_brief.txt`. Failure pings are short **text**, not a second document.

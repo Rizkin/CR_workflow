@@ -29,7 +29,7 @@ from llm_client import LlmError, LlmRateLimitError, chat as llm_chat, default_mo
 load_dotenv()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-5.5").strip()
 DEFAULT_MODEL = default_model()
 
 
@@ -968,6 +968,39 @@ def enrich_items(source: str, item_texts: list[str], model: str, *, known_headin
     return out
 
 
+_PROPER_NAME = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
+
+
+def proper_name_spans(text: str) -> list[str]:
+    """Multi-word capitalized spans (people and orgs), not sentence-initial singles."""
+    return _PROPER_NAME.findall(text or "")
+
+
+def names_grounded(claim: str, source: str) -> bool:
+    """True when every proper-name span in `claim` appears in `source`.
+
+    Spaces are ignored so ``Kobeissi Letter`` matches ``@KobeissiLetter``.
+    A span missing from the source is an invented name (Jerome Powell on a
+    video that never said it).
+    """
+    src = re.sub(r"\s+", "", (source or "").lower())
+    for name in proper_name_spans(claim):
+        if re.sub(r"\s+", "", name.lower()) not in src:
+            return False
+    return True
+
+
+def drop_ungrounded_lines(lines: list[str], source: str) -> list[str]:
+    kept: list[str] = []
+    for line in lines:
+        if names_grounded(line, source):
+            kept.append(line)
+            continue
+        missing = [n for n in proper_name_spans(line) if re.sub(r"\s+", "", n.lower()) not in re.sub(r"\s+", "", (source or "").lower())]
+        log(f"dropped ungrounded name(s) {missing}: {line[:160]}")
+    return kept
+
+
 def clip_words(text: str, n: int) -> str:
     words = _WS.split((text or "").strip())
     words = [w for w in words if w]
@@ -1131,14 +1164,19 @@ def normalize_item(row: dict, *, source: str, source_text: str) -> dict | None:
     headline = clip_words(str(row.get("headline") or "").strip(), HEADLINE_MAX_WORDS)
     if not headline:
         return None
+    if not names_grounded(headline, source_text):
+        log(f"dropped ungrounded headline for {source}: {headline[:160]}")
+        return None
     bullets_raw = row.get("bullets") or []
     if isinstance(bullets_raw, str):
         bullets_raw = [bullets_raw]
     bullets: list[str] = []
     for b in bullets_raw:
         t = clip_words(str(b).strip(), BULLET_MAX_WORDS)
-        if t:
+        if t and names_grounded(t, source_text):
             bullets.append(t)
+        elif t:
+            log(f"dropped ungrounded bullet for {source}: {t[:160]}")
     if not bullets:
         fallback = clip_words(source_text, BULLET_MAX_WORDS)
         if fallback:
@@ -1148,6 +1186,9 @@ def normalize_item(row: dict, *, source: str, source_text: str) -> dict | None:
     bullets = bullets[:MAX_BULLETS]
     impl_raw = none_sentinel(row.get("implication"))
     implication = clip_words(str(impl_raw or "").strip(), IMPLICATION_MAX_WORDS)
+    if implication and not names_grounded(implication, source_text):
+        log(f"dropped ungrounded implication for {source}: {implication[:160]}")
+        implication = ""
     region = normalize_region(row.get("region"))
     asset_class = normalize_asset(row.get("asset_class"))
     desk = derive_desk(asset_class=asset_class, region=region, text=source_text)
@@ -1158,12 +1199,12 @@ def normalize_item(row: dict, *, source: str, source_text: str) -> dict | None:
         raw_c = [raw_c]
     if isinstance(raw_c, list):
         for c in raw_c:
-            if isinstance(c, str) and c.strip():
+            if isinstance(c, str) and c.strip() and names_grounded(c, source_text):
                 catalysts.append({"text": c.strip(), "date": ""})
             elif isinstance(c, dict):
                 t = str(c.get("text") or c.get("event") or c.get("catalyst") or "").strip()
                 d = str(c.get("date") or "").strip()
-                if t:
+                if t and names_grounded(t, source_text):
                     catalysts.append({"text": t, "date": d})
     return sanitize_item(
         {
@@ -1225,11 +1266,20 @@ def synthesize_bluf_watch(items: list[dict], tldr: str, model: str) -> tuple[lis
     if isinstance(watch, str):
         watch = [watch]
     sources = [str(it.get("source") or "") for it in items]
-    bluf_out = scrub_brief_lines(
-        [clip_words(str(x).strip(), BLUF_MAX_WORDS) for x in bluf if str(x).strip()],
-        sources,
+    corpus = "\n".join(
+        [tldr or ""] + [str(it.get("source_text") or "") for it in items]
     )
-    watch_out = scrub_brief_lines([str(x).strip() for x in watch if str(x).strip()], sources)
+    bluf_out = drop_ungrounded_lines(
+        scrub_brief_lines(
+            [clip_words(str(x).strip(), BLUF_MAX_WORDS) for x in bluf if str(x).strip()],
+            sources,
+        ),
+        corpus,
+    )
+    watch_out = drop_ungrounded_lines(
+        scrub_brief_lines([str(x).strip() for x in watch if str(x).strip()], sources),
+        corpus,
+    )
     if len(bluf_out) < 3:
         fb, _ = fallback_bluf_watch(items)
         for line in fb:

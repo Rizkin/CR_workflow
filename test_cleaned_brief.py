@@ -1,0 +1,149 @@
+"""Cleaned brief: prompt file, name grounding, and slide styling. No network."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from docx import Document
+from pptx import Presentation
+
+import cleaned_brief as cb
+
+
+def _digest(path: Path) -> None:
+    doc = Document()
+    doc.add_heading("Daily Digest", level=1)
+    doc.add_paragraph("TL;DR: Red Sea traffic is the day's main risk.")
+    doc.add_heading("CapitalCosm", level=2)
+    doc.add_paragraph(
+        "Alasdair Macleod said bond yields and food prices are the constraint on trade."
+    )
+    doc.save(str(path))
+
+
+class PromptAndNormalizeTests(unittest.TestCase):
+    def test_prompt_file_keeps_the_brief_rules_without_a_firm_name(self) -> None:
+        text = cb.load_prompt()
+        self.assertIn("Bottom Line Up Front", text)
+        self.assertIn("#051C2C", text)
+        self.assertIn("shaded_phrases", text)
+        self.assertNotIn("McKinsey", text)
+        self.assertNotIn("mckinsey", text.lower())
+
+    def test_normalize_drops_ungrounded_names_and_keeps_shaded_ranges(self) -> None:
+        corpus = (
+            "CapitalCosm Alasdair Macleod said bond yields and food prices "
+            "are the constraint on trade."
+        )
+        deck = cb.normalize_deck(
+            {
+                "governing_thought": "Jerome Powell signals a cut.",
+                "items": [
+                    {
+                        "action_title": "Jerome Powell signals a cut.",
+                        "bluf": "The Federal Reserve is about to ease.",
+                        "so_what": ["Cuts arrive next month."],
+                        "source": "CapitalCosm",
+                    },
+                    {
+                        "action_title": "Food prices are the binding constraint on trade.",
+                        "bluf": "Alasdair Macleod treats food prices as the binding constraint.",
+                        "key_facts": ["Bond yields and food prices are both in the talk."],
+                        "drivers": ["Food prices limit trade."],
+                        "so_what": ["A +$6-10/bbl path is the stress case."],
+                        "accent_phrase": "+$6-10/bbl",
+                        "shaded_phrases": ["+$6-10/bbl", "~20-30% chance"],
+                        "confidence": "Confidence is moderate if food prices stay high.",
+                        "watch": ["Food prices over the next 45 days."],
+                        "source": "CapitalCosm",
+                    },
+                ],
+            },
+            corpus,
+        )
+        self.assertEqual(len(deck["items"]), 1)
+        item = deck["items"][0]
+        self.assertNotIn("Powell", item["action_title"])
+        self.assertEqual(item["accent_phrase"], "+$6-10/bbl")
+        self.assertIn("+$6-10/bbl", item["shaded_phrases"])
+        self.assertNotIn("~20-30% chance", item["shaded_phrases"])
+        self.assertEqual(deck["governing_thought"], item["action_title"])
+
+
+class RenderTests(unittest.TestCase):
+    def test_slides_use_navy_titles_one_accent_and_quiet_shade(self) -> None:
+        deck = {
+            "governing_thought": "Food prices constrain trade through the Red Sea.",
+            "items": [
+                {
+                    "action_title": "Food prices constrain trade through the Red Sea.",
+                    "bluf": "Alasdair Macleod treats food prices as the binding constraint.",
+                    "key_facts": ["Bond yields and food prices are both in the talk."],
+                    "drivers": ["Food prices limit trade."],
+                    "so_what": ["A +$6-10/bbl path is the stress case, a ~20-30% chance."],
+                    "accent_phrase": "+$6-10/bbl",
+                    "shaded_phrases": ["+$6-10/bbl", "~20-30% chance"],
+                    "confidence": "Confidence is moderate if food prices stay high.",
+                    "watch": ["Food prices over the next 45 days."],
+                    "source": "CapitalCosm",
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cleaned-2026-10-09.pptx"
+            cb.render_pptx(deck, "2026-10-09", path)
+            prs = Presentation(str(path))
+            self.assertEqual(len(prs.slides), 2)
+            item = prs.slides[1]._element.xml
+            self.assertEqual(item.lower().count("00a3e0"), 1)
+            self.assertIn("051C2C", item)
+            self.assertIn("Georgia", item)
+            self.assertIn("Calibri", item)
+            self.assertIn(cb.SHADE, item)
+            text = "\n".join(shape.text_frame.text for shape in prs.slides[1].shapes if shape.has_text_frame)
+            self.assertIn("So what", text)
+            self.assertIn("Source: CapitalCosm", text)
+            self.assertIn("+$6-10/bbl", text)
+            self.assertNotIn("McKinsey", text)
+
+    def test_run_calls_haiku_5_5_with_thinking_off(self) -> None:
+        captured: dict = {}
+
+        def fake_chat(system, user, **kwargs):
+            captured["system"] = system
+            captured["user"] = user
+            captured["kwargs"] = kwargs
+            return """{
+              "governing_thought": "Food prices constrain trade through the Red Sea.",
+              "items": [{
+                "action_title": "Food prices constrain trade through the Red Sea.",
+                "bluf": "Alasdair Macleod treats food prices as the binding constraint.",
+                "key_facts": ["Bond yields and food prices are both in the talk."],
+                "drivers": ["Food prices limit trade."],
+                "so_what": ["A +$6-10/bbl path is the stress case, a ~20-30% chance."],
+                "accent_phrase": "+$6-10/bbl",
+                "shaded_phrases": ["+$6-10/bbl", "~20-30% chance"],
+                "confidence": "Confidence is moderate if food prices stay high.",
+                "watch": ["Food prices over the next 45 days."],
+                "source": "CapitalCosm"
+              }]
+            }"""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = Path(tmp) / "digest_20261009.docx"
+            _digest(digest)
+            with patch.object(cb, "openrouter_chat", fake_chat):
+                out = cb.run_cleaned_brief(digest)
+            self.assertEqual(out.name, "cleaned-2026-10-09.pptx")
+            self.assertTrue(out.is_file())
+            self.assertEqual(captured["kwargs"]["model"], "anthropic/claude-haiku-5.5")
+            self.assertEqual(captured["kwargs"]["reasoning_effort"], "none")
+            self.assertIn("Alasdair Macleod", captured["user"])
+            self.assertIn("Bottom Line Up Front", captured["system"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,8 +7,8 @@ CSV columns stay: date,prompt_tokens,completion_tokens,total_tokens,usd_est,mode
 
 - OpenRouter: usage.prompt_tokens / usage.completion_tokens; USD = tokens × list price.
 - Ollama: prompt_eval_count / eval_count; usd_est delta is 0 (local).
-Default anthropic/claude-haiku-4.5 list (verified Aug 2026 against OpenRouter listings):
-  $1 per million input tokens, $5 per million output tokens.
+Default anthropic/claude-haiku-5.5 list (OpenRouter, October 2026):
+  $0.10 per million input tokens, $0.50 per million output tokens.
 Override with OPENROUTER_PRICE_IN_PER_M / OPENROUTER_PRICE_OUT_PER_M so prices can
 be updated without code changes. Whisper (local / Groq / OpenRouter STT) is not logged.
 """
@@ -35,10 +35,10 @@ except ZoneInfoNotFoundError:
 # 1 means the 7:00 a.m. run reaches back to midnight one day before this morning's midnight.
 DEFAULT_LOOKBACK_DAYS = 1
 
-# OpenRouter list prices (USD per 1M tokens) for anthropic/claude-haiku-4.5 as of Aug 2026.
-# https://openrouter.ai/models — update via env if the listing changes.
-DEFAULT_PRICE_IN_PER_M = 1.0
-DEFAULT_PRICE_OUT_PER_M = 5.0
+# OpenRouter list prices (USD per 1M tokens) for anthropic/claude-haiku-5.5 as of October 2026.
+# https://openrouter.ai/anthropic/claude-haiku-5.5 — update via env if the listing changes.
+DEFAULT_PRICE_IN_PER_M = 0.10
+DEFAULT_PRICE_OUT_PER_M = 0.50
 
 CSV_COLUMNS = [
     "date",
@@ -60,7 +60,7 @@ _models: list[str] = []
 
 
 def prices_per_million() -> tuple[float, float]:
-    """Current USD per 1M prompt / completion tokens (env overrides, else Haiku 4.5 list)."""
+    """Current USD per 1M prompt / completion tokens (env overrides, else Haiku 5.5 list)."""
     return (
         _env_float("OPENROUTER_PRICE_IN_PER_M", DEFAULT_PRICE_IN_PER_M),
         _env_float("OPENROUTER_PRICE_OUT_PER_M", DEFAULT_PRICE_OUT_PER_M),

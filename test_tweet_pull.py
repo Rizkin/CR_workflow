@@ -464,6 +464,25 @@ class PromptTests(unittest.TestCase):
         self.assertIn("Tags:", tp.TWEET_SYSTEM)
         self.assertIn("Entities:", tp.TWEET_SYSTEM)
         self.assertIn("@handle", tp.TWEET_SYSTEM)
+        for banned in ("Jerome Powell", "Federal Reserve", "@federalreserve", "CPI printed 3.1"):
+            self.assertNotIn(banned, tp.TWEET_SYSTEM)
+
+    def test_summarize_drops_names_absent_from_notes(self) -> None:
+        notes = "@TankerDesk says 18 laden VLCCs are waiting at Bab el-Mandeb."
+        leaked = (
+            "TL;DR: The Fed will stay on hold.\n"
+            "Key points:\n"
+            "- @TankerDesk says 18 laden VLCCs are waiting at Bab el-Mandeb.\n"
+            "- Jerome Powell said the Federal Reserve will cut.\n"
+            "Tags: shipping\n"
+            "Entities: Bab el-Mandeb, Jerome Powell, Federal Reserve\n"
+        )
+        with patch.object(tp, "llm_chat", return_value=leaked):
+            out = tp.summarize_tweets(notes, "qwen3.5:2b")
+        self.assertNotIn("Powell", out)
+        self.assertNotIn("Federal Reserve", out)
+        self.assertIn("Bab el-Mandeb", out)
+        self.assertIn("18", out)
 
 
 if __name__ == "__main__":

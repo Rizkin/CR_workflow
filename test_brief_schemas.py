@@ -36,6 +36,74 @@ class SentinelTests(unittest.TestCase):
         self.assertIn(item["conviction"], {"high", "med", "low"})
         self.assertNotIn("conviction", row)  # model field unused
 
+    def test_drops_powell_headline_absent_from_capitalcosm_source(self) -> None:
+        # 2026-10-07 Telegram brief invented this on the Alasdair Macleod item.
+        # The digest section never names Powell; the #src tag is only the section.
+        source = (
+            "Alistair Mloud argues that rising bond yields and credit default swap "
+            "premiums are creating a global debt trap. He cites a jump from 33% to 80% "
+            "in France. He expects US 10-year yields to reach 14% by year-end."
+        )
+        row = {
+            "headline": (
+                "Federal Reserve Chair Jerome Powell signals potential rate cuts "
+                "amid cooling inflation data."
+            ),
+            "bullets": [
+                "Inflation figures have dropped to their lowest level in over two years.",
+                "The Fed is considering a reduction in the federal funds target range.",
+            ],
+            "implication": "none",
+            "region": "none",
+            "asset_class": "none",
+            "catalysts": ["Federal Reserve policy meeting"],
+            "source": "CapitalCosm",
+        }
+        item = bc.normalize_item(row, source="CapitalCosm", source_text=source)
+        self.assertIsNone(item)
+
+    def test_keeps_headline_whose_names_are_in_source(self) -> None:
+        source = "Omar Abdullah warns the Form 6 process is already active in Jammu and Kashmir."
+        row = {
+            "headline": "Omar Abdullah warns the Form 6 process is active.",
+            "bullets": ["The process is already active in Jammu and Kashmir."],
+            "implication": "none",
+            "region": "none",
+            "asset_class": "none",
+            "catalysts": [],
+        }
+        item = bc.normalize_item(row, source="ThePrint", source_text=source)
+        self.assertIsNotNone(item)
+        self.assertIn("Omar Abdullah", item["headline"])
+
+    def test_bluf_drops_powell_not_in_item_sources(self) -> None:
+        items = [
+            {
+                "headline": "Bond yields are driving a debt trap.",
+                "bullets": ["Credit default swap rates jumped from 33% to 80%."],
+                "implication": "",
+                "conviction": "high",
+                "desk": "markets",
+                "region": "none",
+                "asset_class": "rates-fi",
+                "source": "CapitalCosm",
+                "source_text": (
+                    "Bond yields and credit default swap rates jumped from 33% to 80%."
+                ),
+                "catalysts": [],
+            }
+        ]
+        payload = (
+            '{"bluf":["Federal Reserve Chair Jerome Powell signals potential rate cuts.",'
+            '"Bond yields are driving a debt trap."],"watch_ahead":[]}'
+        )
+        with patch.object(bc, "openrouter_chat", return_value=payload):
+            bluf, _watch = bc.synthesize_bluf_watch(items, "Bond yields.", "qwen3.5:2b")
+        joined = " ".join(bluf)
+        self.assertNotIn("Powell", joined)
+        self.assertNotIn("Jerome", joined)
+        self.assertTrue(any("Bond yields" in line or "debt" in line.lower() for line in bluf))
+
     def test_india_text_derives_india_desk(self) -> None:
         row = {
             "headline": "RBI holds",

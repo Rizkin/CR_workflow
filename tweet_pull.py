@@ -71,16 +71,16 @@ TWEET_SYSTEM = (
     "Tags: <lowercase hyphenated topics, comma-separated>\n"
     "Entities: <names of people, companies, tickers, products, places, comma-separated>\n"
     "\n"
-    "EXAMPLE OF A CORRECT OUTPUT\n"
+    "EXAMPLE OF A CORRECT OUTPUT (format only — never copy its names, numbers, dates, or claims)\n"
     "\n"
-    "TL;DR: Several accounts say the Fed will stay on hold after a 3.1% CPI print. "
-    "One desk flags a Hormuz shipping risk.\n"
+    "TL;DR: Two accounts describe a queue of laden tankers at a Red Sea chokepoint. "
+    "One desk says war-risk premiums stay elevated until escorts resume.\n"
     "Key points:\n"
-    "- @zerohedge says CPI printed 3.1% year over year and calls a September cut unlikely.\n"
-    "- @HormuzLetter says two tankers diverted away from the strait after a reported attack.\n"
-    "- @KobeissiLetter quotes @federalreserve: the statement keeps \"data dependent\" wording.\n"
-    "Tags: monetary-policy, inflation, shipping, hormuz\n"
-    "Entities: Federal Reserve, CPI, Hormuz\n"
+    "- @TankerDesk says 18 laden VLCCs are waiting at Bab el-Mandeb.\n"
+    "- @RouteWatch says average transit delays hit 12 days and calls the backlog sticky.\n"
+    "- @HullNotes quotes @CapeDesk: more cargo is routing via the Cape of Good Hope.\n"
+    "Tags: shipping, red-sea, insurance, tanker-routes\n"
+    "Entities: Bab el-Mandeb, Cape of Good Hope\n"
     "\n"
     "BULLETS\n"
     "- One idea per bullet, 1-2 sentences.\n"
@@ -446,7 +446,12 @@ def summarize_tweets(notes: str, model: str) -> str:
         "@handle. Text only. Summarize them in the required template.\n\n"
         + notes
     )
-    return llm_chat(TWEET_SYSTEM, user, model, max_tokens=900)
+    raw = llm_chat(TWEET_SYSTEM, user, model, max_tokens=900)
+    # Same number/entity provenance as video summaries. The few-shot is format-only;
+    # names and figures that are not in `notes` are dropped before the digest sees them.
+    from postprocess import repair_summary
+
+    return repair_summary(raw, notes, 12)
 
 
 def _backoff_seconds(err: HandleHttpError) -> float:

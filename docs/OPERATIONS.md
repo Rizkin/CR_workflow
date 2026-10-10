@@ -24,7 +24,8 @@ copy env.example .env   # once; then fill key values in .env (never commit it)
 | `.\.venv\Scripts\python.exe tweet_pull.py --date 2026-08-25` | X desk only: last_tweets → `summaries/X desk/20260825_tweets.md` |
 | `.\.venv\Scripts\python.exe test_tweet_pull.py` | Tweet list/window/classify/cap/digest unit tests (mocked HTTP) |
 | `.\.venv\Scripts\python.exe yt_summarize.py --digest --date 2026-08-25` | Rebuild digest from on-disk summaries |
-| `.\.venv\Scripts\python.exe analyst_brief.py summaries\digest_20260825.docx` | Brief only (no YouTube) |
+| `.\.venv\Scripts\python.exe cleaned_brief.py summaries\digest_20260825.docx` | Cleaned `.pptx` only (no YouTube). Needs `OPENROUTER_API_KEY` |
+| `.\.venv\Scripts\python.exe analyst_brief.py summaries\digest_20260825.docx` | Older Word brief (not used by the 7:00 a.m. job) |
 | `.\.venv\Scripts\python.exe test_token_usage.py` | IST window + CSV unit tests |
 | `.\.venv\Scripts\python.exe test_captions.py` | Caption 429 vs missing-track classification; Whisper provider order |
 | `.\.venv\Scripts\python.exe test_error_log.py` | Redaction + stub/recovered unit tests |
@@ -53,7 +54,7 @@ The 7:00 a.m. job lists `channels.txt` with yt-dlp. YouTube may reject a logged-
 
 - Firefox + `YTDLP_COOKIES_FROM_BROWSER=firefox` (often no DPAPI).
 - If you insist on `--cookies-from-browser`, run `--once` from an interactive PowerShell as the same Windows user who is signed into Edge (here: `rizwa`), with Edge closed.
-- Update yt-dlp (`.\.venv\Scripts\python.exe -m yt_dlp -U`); Chromium cookie encryption keeps changing. Optionally `YTDLP_SLEEP_REQUESTS=1` if it still bot-checks.
+- Update yt-dlp (`.\.venv\Scripts\python.exe -m yt_dlp -U`); Chromium cookie encryption keeps changing. Unset `YTDLP_SLEEP_REQUESTS` already waits 5s between yt-dlp HTTP calls; raise it if a longer `channels.txt` still bot-checks.
 
 ## GPU phases (RTX 3050 4GB)
 
@@ -62,7 +63,7 @@ Never run Whisper and Ollama on the GPU at the same time.
 0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only).
 1. **Captions** — all videos, no GPU.
 2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
-3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest / analyst brief (digest only if YouTube newly_summarized ≥ 1).
+3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1). The cleaned deck is a separate OpenRouter call.
 
 Keep the Ollama Windows app / `ollama serve` running overnight. Laptop AC + logged-on policy is unchanged.
 
@@ -97,7 +98,7 @@ Overnight:
 
 ## Empty-day skip
 
-If **zero YouTube videos** are newly summarized (`newly_summarized < 1`): skip digest, skip analyst brief, skip the brief file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping. “No new videos” is success.
+If **zero YouTube videos** are newly summarized (`newly_summarized < 1`): skip digest, skip the cleaned brief, skip the file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping. “No new videos” is success.
 
 This skip does **not** look at tweets. If YouTube is empty but `tweet_pull` found posts, the job still **writes** `summaries/X desk/YYYYMMDD_tweets.md` and still **skips** digest / brief / Telegram. Tweets alone never open the digest path.
 
@@ -147,8 +148,9 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 **Optional OpenRouter fallback**
 
-- `OPENROUTER_API_KEY` — only if Ollama is down or `LLM_BACKEND=openrouter`
-- `OPENROUTER_MODEL` (optional; default `anthropic/claude-haiku-4.5`)
+- `OPENROUTER_API_KEY` — required for the cleaned brief (`cleaned-YYYY-MM-DD.pptx`). Also the fallback if Ollama is down or `LLM_BACKEND=openrouter`.
+- `OPENROUTER_MODEL` (optional; default `anthropic/claude-haiku-5.5`)
+- `CLEANED_BRIEF_MODEL` (optional; default `anthropic/claude-haiku-5.5`) — the cleaned `.pptx` only
 
 **X / twitterapi.io (required for tweet pull)**
 
@@ -172,7 +174,8 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 - `YTDLP_COOKIES_FILE` — **recommended.** Local Netscape `cookies.txt` (gitignored; never commit). Wins over the browser var so 7:00 a.m. never decrypts Chromium cookies.
 - `YTDLP_COOKIES_FROM_BROWSER` — `firefox` (often no DPAPI), or `edge` / `chrome` only from an interactive session as the same user. Close the browser first. Task Scheduler / Cursor often hit `Failed to decrypt with DPAPI`.
-- `YTDLP_SLEEP_REQUESTS` — optional seconds between yt-dlp HTTP requests (e.g. `1`) if cookies still get bot-checked.
+- `YTDLP_SLEEP_REQUESTS` — seconds yt-dlp waits between its own HTTP requests. Unset uses **5**. Set `0` to disable.
+- `YTDLP_DATE_BATCH_DELAY_SECONDS` — pause before each upload-date batch (10 videos). Unset uses **5**. Set `0` to disable. Sits on top of `CHANNEL_DELAY_SECONDS` between sources.
 
 **Optional tuning (see `env.example`)**
 

@@ -25,7 +25,7 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:2b").strip() or "qwen3.5:2b"
 OLLAMA_FALLBACK_MODEL = os.getenv("OLLAMA_FALLBACK_MODEL", "qwen3.5:4b").strip() or "qwen3.5:4b"
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "anthropic/claude-haiku-5.5").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
@@ -566,6 +566,7 @@ def openrouter_chat(
     temperature: float = 0.3,
     json_mode: bool = False,
     format: dict | str | None = None,
+    reasoning_effort: str | None = None,
 ) -> str:
     if not OPENROUTER_API_KEY:
         raise LlmError("OPENROUTER_API_KEY isn't set. Add it to .env.")
@@ -589,6 +590,8 @@ def openrouter_chat(
         }
         if use_json or format is not None:
             payload["response_format"] = {"type": "json_object"}
+        if reasoning_effort:
+            payload["reasoning"] = {"effort": reasoning_effort}
         try:
             r = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=300)
         except requests.RequestException as e:
