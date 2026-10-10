@@ -151,6 +151,12 @@ class RenderTests(unittest.TestCase):
             self.assertIn("+$6-10/bbl", text)
             self.assertIn("KEY FACTS", text)
             self.assertNotIn("McKinsey", text)
+            noted = dict(deck)
+            noted["picture_note"] = "Forge is not reachable at http://127.0.0.1:7860."
+            note_path = Path(tmp) / "noted.docx"
+            cb.render_docx(noted, "2026-10-09", note_path)
+            note_text, _note_xml = _docx_dump(note_path)
+            self.assertIn("No pictures in this file.", note_text)
 
     def test_render_with_image_bytes_still_writes(self) -> None:
         deck = {
@@ -288,6 +294,7 @@ class ForgeClientTests(unittest.TestCase):
                     )
         self.assertTrue(png)
         load.assert_called_once_with("dreamshaper")
+        self.assertTrue(captured["json"]["send_images"])
         self.assertIn("stock photo of Medicare clinic paperwork", captured["json"]["prompt"])
         self.assertIn("glowing lines and particles", captured["json"]["prompt"])
         self.assertIn("no text", captured["json"]["prompt"])

@@ -379,20 +379,25 @@ def scene_subject(text: str) -> str:
     return re.sub(r"\s+", " ", raw).strip(" .,;:—-?!'\"“”")
 
 
+last_image_error = ""
+
+
 def forge_image(prompt: str, *, source: str = "") -> bytes | None:
     """One 512×512 stock photo of the topic, with no people. Never raises."""
+    global last_image_error
     title = " ".join((prompt or "").split())
     if not title:
         return None
     state = forge_probe(timeout=3.0)
     if state == "api-disabled":
-        print(
-            f"[forge] REST API is off at {FORGE_URL} (add --api to COMMANDLINE_ARGS); "
-            f"no image for: {title[:80]}"
+        last_image_error = (
+            f"REST API is off at {FORGE_URL}. Add --api to COMMANDLINE_ARGS in webui-user.bat and restart Forge."
         )
+        print(f"[forge] {last_image_error} No image for: {title[:80]}")
         return None
     if state != "ok":
-        print(f"[forge] not reachable at {FORGE_URL}; no image for: {title[:80]}")
+        last_image_error = f"Forge is not reachable at {FORGE_URL}."
+        print(f"[forge] {last_image_error} No image for: {title[:80]}")
         return None
     style = style_for(source, title)
     ensure_checkpoint(style["model"])
@@ -410,6 +415,7 @@ def forge_image(prompt: str, *, source: str = "") -> bytes | None:
         "batch_size": 1,
         "n_iter": 1,
         "cfg_scale": 7,
+        "send_images": True,
     }
     try:
         r = requests.post(
@@ -418,10 +424,12 @@ def forge_image(prompt: str, *, source: str = "") -> bytes | None:
             timeout=max(30, FORGE_IMAGE_TIMEOUT),
         )
     except requests.RequestException as e:
-        print(f"[forge] txt2img failed ({type(e).__name__}) for: {title[:80]}")
+        last_image_error = f"txt2img failed ({type(e).__name__}) at {FORGE_URL}."
+        print(f"[forge] {last_image_error} No image for: {title[:80]}")
         return None
     if not r.ok:
-        print(f"[forge] txt2img HTTP {r.status_code} for: {title[:80]}")
+        last_image_error = f"txt2img HTTP {r.status_code} at {FORGE_URL}."
+        print(f"[forge] {last_image_error} No image for: {title[:80]}")
         return None
     try:
         data = r.json()
@@ -430,13 +438,18 @@ def forge_image(prompt: str, *, source: str = "") -> bytes | None:
         return None
     images = data.get("images") if isinstance(data, dict) else None
     if not isinstance(images, list) or not images:
-        print(f"[forge] txt2img returned no image for: {title[:80]}")
+        one = data.get("image") if isinstance(data, dict) else None
+        images = [one] if isinstance(one, str) and one.strip() else None
+    if not isinstance(images, list) or not images:
+        last_image_error = "txt2img returned no image bytes."
+        print(f"[forge] {last_image_error} No image for: {title[:80]}")
         return None
     raw = images[0]
     if not isinstance(raw, str) or not raw.strip():
+        last_image_error = "txt2img returned an empty image."
         return None
     # Some servers prefix with data:image/png;base64,
-    if "," in raw[:40]:
+    if raw.startswith("data:") and "," in raw[:80]:
         raw = raw.split(",", 1)[1]
     try:
         return base64.b64decode(raw)

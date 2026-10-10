@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 
 from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
@@ -27,6 +28,7 @@ from brief_core import (
     parse_digest_docx,
     strip_metadata_from_text,
 )
+import forge_client
 from forge_client import ensure_forge_running, forge_image
 from llm_client import LlmError, openrouter_chat
 
@@ -651,10 +653,15 @@ def _attach_images(deck: dict) -> None:
     print(f"[forge] {status}")
     lowered = status.lower()
     if "unavailable" in lowered or "did not answer" in lowered:
+        deck["picture_note"] = status
         return
+    forge_client.last_image_error = ""
     for item in deck["items"]:
         png = forge_image(_image_subject(item), source=str(item.get("source") or ""))
         item["image_bytes"] = png
+    got = sum(1 for it in deck["items"] if it.get("image_bytes"))
+    if got == 0:
+        deck["picture_note"] = forge_client.last_image_error or status
 
 
 def _bullet_lines(
@@ -680,9 +687,16 @@ def _render_item(doc: Document, item: dict) -> None:
         ],
     )
     image_bytes = item.get("image_bytes")
-    widths = [4.55, 2.45] if image_bytes else [PAGE_INNER]
-    body = doc.add_table(rows=1, cols=len(widths))
-    _prepare_table(body, widths)
+    if image_bytes:
+        picture = doc.add_paragraph()
+        picture.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _space(picture, before=8, after=8)
+        try:
+            picture.add_run().add_picture(io.BytesIO(image_bytes), width=Inches(6.2))
+        except Exception as exc:
+            print(f"[cleaned-brief] could not embed picture ({type(exc).__name__})")
+    body = doc.add_table(rows=1, cols=1)
+    _prepare_table(body, [PAGE_INNER])
     text_cell = body.rows[0].cells[0]
     _shade_cell(text_cell, "FFFFFF")
     _cell_margins(text_cell, top=90, bottom=40, left=160, right=120)
@@ -695,18 +709,6 @@ def _render_item(doc: Document, item: dict) -> None:
     if not lines:
         lines.append((item.get("bluf") or "", BODY_FONT, 12, BODY, False, False))
     _add_marked_lines(text_cell, lines, accent=accent, shaded=shaded, accent_state=accent_state, label_rule=True)
-    if image_bytes:
-        photo = body.rows[0].cells[1]
-        _shade_cell(photo, PHOTO_WELL)
-        _cell_margins(photo, top=90, bottom=80, left=80, right=80)
-        _valign(photo, "center")
-        paragraph = photo.paragraphs[0]
-        paragraph.clear()
-        _space(paragraph, before=0, after=0)
-        try:
-            paragraph.add_run().add_picture(io.BytesIO(image_bytes), width=Inches(2.15))
-        except Exception:
-            photo.paragraphs[0].add_run("")
 
     so = doc.add_table(rows=1, cols=1)
     _prepare_table(so, [PAGE_INNER])
@@ -775,6 +777,12 @@ def render_docx(deck: dict, date_iso: str, path: Path) -> Path:
             (deck.get("governing_thought") or "Daily brief", TITLE_FONT, 22, WHITE, True),
         ],
     )
+    note = (deck.get("picture_note") or "").strip()
+    if note:
+        note_p = doc.add_paragraph()
+        _space(note_p, before=8, after=4)
+        note_run = note_p.add_run(f"No pictures in this file. {note}")
+        _set_run_font(note_run, BODY_FONT, 12, ACCENT_RGB, bold=True)
     index_gap = doc.add_paragraph()
     _space(index_gap, before=8, after=2)
     _keep_heading(index_gap)
