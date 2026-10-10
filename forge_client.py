@@ -105,6 +105,7 @@ def forge_image(prompt: str) -> bytes | None:
     if not title:
         return None
     if not forge_reachable(timeout=3.0):
+        print(f"[forge] not reachable at {FORGE_URL}; no image for: {title[:80]}")
         return None
     payload = {
         "prompt": f"{title}, {STYLE_SUFFIX}",
@@ -123,16 +124,20 @@ def forge_image(prompt: str) -> bytes | None:
             json=payload,
             timeout=max(30, FORGE_IMAGE_TIMEOUT),
         )
-    except requests.RequestException:
+    except requests.RequestException as e:
+        print(f"[forge] txt2img failed ({type(e).__name__}) for: {title[:80]}")
         return None
     if not r.ok:
+        print(f"[forge] txt2img HTTP {r.status_code} for: {title[:80]}")
         return None
     try:
         data = r.json()
     except ValueError:
+        print(f"[forge] txt2img returned non-JSON for: {title[:80]}")
         return None
     images = data.get("images") if isinstance(data, dict) else None
     if not isinstance(images, list) or not images:
+        print(f"[forge] txt2img returned no image for: {title[:80]}")
         return None
     raw = images[0]
     if not isinstance(raw, str) or not raw.strip():

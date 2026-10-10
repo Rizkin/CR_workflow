@@ -253,6 +253,75 @@ def _digest_prompt(parsed, date_iso: str) -> str:
     return "\n\n".join(blocks)
 
 
+def videos_from_section(name: str, raw_text: str) -> list[dict]:
+    """One record per video (or the X desk) inside a digest channel section.
+
+    Each video is the block that starts at a TL;DR. The line just before that
+    TL;DR is the title. Key-point lines stay on that video and are not treated
+    as the next title.
+    """
+    blocks = [" ".join(b.split()) for b in re.split(r"\n\s*\n", raw_text or "") if b.strip()]
+    tldr_at = [i for i, b in enumerate(blocks) if re.match(r"(?i)^tl;dr\b", b)]
+    videos: list[dict] = []
+    for n, i in enumerate(tldr_at):
+        end = tldr_at[n + 1] if n + 1 < len(tldr_at) else len(blocks)
+        title = ""
+        if i > 0:
+            prev = blocks[i - 1]
+            if not re.match(r"(?i)^(key points|note:|tl;dr)\b", prev):
+                title = prev
+        bluf = re.sub(r"(?i)^tl;dr\s*:?\s*", "", blocks[i]).strip()
+        facts: list[str] = []
+        for b in blocks[i + 1 : end]:
+            if re.match(r"(?i)^(key points|note:)\b", b):
+                continue
+            facts.append(b.lstrip("-• ").strip())
+        if n + 1 < len(tldr_at) and facts:
+            next_title = blocks[tldr_at[n + 1] - 1]
+            if facts[-1] == next_title:
+                facts.pop()
+        if bluf in {"[unclear]", ""}:
+            bluf = facts[0] if facts else (title or name)
+        videos.append(
+            {
+                "action_title": (title or name).strip(),
+                "bluf": bluf.strip(),
+                "key_facts": facts,
+                "source": name,
+            }
+        )
+    return videos
+
+
+def deck_from_digest(parsed) -> dict:
+    """Keep every digest video. Do not ask a model to drop or rewrite them."""
+    items: list[dict] = []
+    for section in parsed.sections:
+        for video in videos_from_section(section.name, section.raw_text):
+            bluf = video["bluf"]
+            facts = video["key_facts"]
+            so = [bluf] if bluf else facts[:1]
+            items.append(
+                {
+                    "action_title": video["action_title"],
+                    "bluf": bluf,
+                    "key_facts": facts,
+                    "drivers": [],
+                    "so_what": so,
+                    "accent_phrase": _auto_accent(facts + so),
+                    "shaded_phrases": [],
+                    "confidence": "",
+                    "watch": [],
+                    "source": video["source"],
+                    "image_bytes": None,
+                }
+            )
+    if not items:
+        return fallback_deck(parsed)
+    thought = items[0]["bluf"] or items[0]["action_title"]
+    return {"governing_thought": thought, "items": items}
+
+
 def fallback_deck(parsed) -> dict:
     """One slide per digest section when the model call or grounding yields nothing."""
     items: list[dict] = []
@@ -489,7 +558,24 @@ def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
     ]
     _fill_frame(list_frame, headlines, accent="", shaded=[], accent_state={"used": False})
 
+    pages: list[dict] = []
     for item in deck["items"]:
+        facts = list(item.get("key_facts") or [])
+        chunks = [facts[i : i + 4] for i in range(0, len(facts), 4)] or [[]]
+        for idx, chunk in enumerate(chunks):
+            page = dict(item)
+            page["key_facts"] = chunk
+            page["part"] = idx + 1
+            page["parts"] = len(chunks)
+            if idx > 0:
+                page["drivers"] = []
+                page["so_what"] = []
+                page["confidence"] = ""
+                page["watch"] = []
+                page["image_bytes"] = None
+            pages.append(page)
+
+    for item in pages:
         slide = _white_slide(prs)
         _rect(slide, Inches(0), Inches(0), rail_w, SLIDE_H, fill=ACCENT_RGB)
         _rect(slide, Inches(0), Inches(0), SLIDE_W, Inches(1.85), fill=NAVY)
@@ -505,10 +591,14 @@ def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
             text_right = img_left - Inches(0.2)
         text_width = text_right - margin
 
-        title_frame = _box(slide, margin, Inches(0.22), text_width, Inches(1.0))
+        title_size = Pt(18) if len(item["action_title"].split()) > 14 else Pt(22)
+        title_text = item["action_title"]
+        if item.get("parts", 1) > 1:
+            title_text = f"{title_text}  ({item['part']}/{item['parts']})"
+        title_frame = _box(slide, margin, Inches(0.18), text_width, Inches(1.05))
         _fill_frame(
             title_frame,
-            [(item["action_title"], {"font": TITLE_FONT, "size": Pt(22), "color": WHITE, "bold": True}, False)],
+            [(title_text, {"font": TITLE_FONT, "size": title_size, "color": WHITE, "bold": True}, False)],
             accent=accent,
             shaded=shaded,
             accent_state=accent_state,
@@ -535,16 +625,18 @@ def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
                 image_bytes = None
                 text_width = SLIDE_W - margin * 2
 
-        col_w = text_width * 0.5 - Inches(0.1)
         gap = Inches(0.2)
-        facts = _box(slide, margin, Inches(2.05), col_w, Inches(2.4))
+        drivers_on = bool(item.get("drivers"))
+        col_w = (text_width - gap) / 2 if drivers_on else text_width
+        facts = _box(slide, margin, Inches(2.05), col_w, Inches(2.35))
         fact_lines = [("Key facts", _label_style(), False)]
         fact_lines.extend((f"• {line}", _body_style(), False) for line in item["key_facts"])
         _fill_frame(facts, fact_lines, accent=accent, shaded=shaded, accent_state=accent_state)
-        drivers = _box(slide, margin + col_w + gap, Inches(2.05), col_w, Inches(2.4))
-        driver_lines = [("Drivers and constraints", _label_style(), False)]
-        driver_lines.extend((f"• {line}", _body_style(), False) for line in item["drivers"])
-        _fill_frame(drivers, driver_lines, accent=accent, shaded=shaded, accent_state=accent_state)
+        if drivers_on:
+            drivers = _box(slide, margin + col_w + gap, Inches(2.05), col_w, Inches(2.35))
+            driver_lines = [("Drivers and constraints", _label_style(), False)]
+            driver_lines.extend((f"• {line}", _body_style(), False) for line in item["drivers"])
+            _fill_frame(drivers, driver_lines, accent=accent, shaded=shaded, accent_state=accent_state)
 
         box_top = Inches(4.55)
         box_height = Inches(1.5)
@@ -614,27 +706,45 @@ def run_cleaned_brief(
     if not corpus.strip():
         raise CleanedBriefError(f"Digest has no text to brief: {digest_path}")
     dest = output or cleaned_output_path(digest_path, day)
-    deck: dict | None = None
-    try:
-        system = load_prompt()
-        raw = openrouter_chat(
-            system,
-            _digest_prompt(parsed, day),
-            model=CLEANED_MODEL or "qwen/qwen3.5-flash-02-23",
-            max_tokens=8000,
-            temperature=0.2,
-            json_mode=True,
-            reasoning_effort="none",
-        )
-        deck = normalize_deck(parse_model_json(raw), corpus)
-        if not deck.get("items"):
-            print("[cleaned-brief] warning: no items survived name checks; using digest sections")
-            deck = fallback_deck(parsed)
-    except (CleanedBriefError, BriefError, LlmError, json.JSONDecodeError, TypeError, ValueError) as e:
-        print(f"[cleaned-brief] warning: model path failed ({e}); using digest sections")
-        deck = fallback_deck(parsed)
+    # The digest is the deck. A model rewrite was dropping whole videos and
+    # inventing items (Delhi garbage on the wrong channel). Optional enrich
+    # stays off unless CLEANED_BRIEF_ENRICH=1.
+    deck = deck_from_digest(parsed)
+    enrich = os.getenv("CLEANED_BRIEF_ENRICH", "").strip().lower() in {"1", "true", "yes"}
+    if enrich:
+        try:
+            raw = openrouter_chat(
+                load_prompt(),
+                _digest_prompt(parsed, day),
+                model=CLEANED_MODEL or "qwen/qwen3.5-flash-02-23",
+                max_tokens=8000,
+                temperature=0.2,
+                json_mode=True,
+                reasoning_effort="none",
+            )
+            extra = normalize_deck(parse_model_json(raw), corpus)
+            by_title = {it["action_title"].lower(): it for it in extra.get("items") or []}
+            for item in deck["items"]:
+                match = by_title.get(item["action_title"].lower())
+                if not match:
+                    continue
+                if match.get("so_what"):
+                    item["so_what"] = match["so_what"]
+                if match.get("confidence"):
+                    item["confidence"] = match["confidence"]
+                if match.get("watch"):
+                    item["watch"] = match["watch"]
+                if match.get("accent_phrase"):
+                    item["accent_phrase"] = match["accent_phrase"]
+                if match.get("shaded_phrases"):
+                    item["shaded_phrases"] = match["shaded_phrases"]
+        except (CleanedBriefError, BriefError, LlmError, json.JSONDecodeError, TypeError, ValueError) as e:
+            print(f"[cleaned-brief] warning: enrich failed ({e}); digest text kept")
+    print(f"[cleaned-brief] {len(deck['items'])} digest items")
     if with_images:
         _attach_images(deck)
+        got = sum(1 for it in deck["items"] if it.get("image_bytes"))
+        print(f"[cleaned-brief] forge images {got}/{len(deck['items'])}")
     return render_pptx(deck, day, dest)
 
 

@@ -64,7 +64,7 @@ Never run Whisper, Ollama, and the Forge checkpoint on the GPU at the same time.
 1. **Captions** — all videos, no GPU.
 2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
 3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1).
-4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: OpenRouter JSON (default `qwen/qwen3.5-flash-02-23`) + one local Forge 512×512 image per item → `cleaned-YYYY-MM-DD.pptx`. A failed image drops that picture only. Empty/failed JSON falls back to a digest-section deck so Telegram always gets a file.
+4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: **one slide per digest video**, using that video’s own title, TL;DR, and key points (not a model rewrite that drops channels). Long videos continue on extra slides. One local Forge 512×512 image per video. A failed image drops that picture only and is logged. Set `CLEANED_BRIEF_ENRICH=1` to let `CLEANED_BRIEF_MODEL` add So-what lines without removing digest text.
 
 Keep the Ollama Windows app / `ollama serve` running overnight. Forge can stay up with the checkpoint unloaded, or the job will cold-start `webui-user.bat` (no `--autolaunch`). Keep numpy at 1.26.2 in the Forge venv. Laptop AC + logged-on policy is unchanged.
 

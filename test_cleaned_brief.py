@@ -167,7 +167,7 @@ class RenderTests(unittest.TestCase):
             pics = [s for s in prs.slides[1].shapes if s.shape_type is not None and s.shape_type == 13]
             self.assertGreaterEqual(len(pics), 1)
 
-    def test_run_calls_qwen_flash_with_thinking_off(self) -> None:
+    def test_digest_keeps_every_video_and_does_not_call_the_model(self) -> None:
         captured: dict = {}
 
         def fake_chat(system, user, **kwargs):
@@ -193,16 +193,34 @@ class RenderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             digest = Path(tmp) / "digest_20261009.docx"
             _digest(digest)
-            with patch.object(cb, "openrouter_chat", fake_chat):
+            chat = unittest.mock.Mock(side_effect=fake_chat)
+            with patch.object(cb, "openrouter_chat", chat):
                 with patch.object(cb, "forge_image", return_value=None):
                     out = cb.run_cleaned_brief(digest, with_images=True)
+            self.assertEqual(chat.call_count, 0)
             self.assertEqual(out.name, "cleaned-2026-10-09.pptx")
-            self.assertTrue(out.is_file())
-            self.assertEqual(captured["kwargs"]["model"], "qwen/qwen3.5-flash-02-23")
-            self.assertEqual(captured["kwargs"]["reasoning_effort"], "none")
-            self.assertNotIn("tools", captured["kwargs"])
-            self.assertIn("Alasdair Macleod", captured["user"])
-            self.assertIn("Bottom Line Up Front", captured["system"])
+            prs = Presentation(str(out))
+            text = "\n".join(
+                shape.text_frame.text for slide in prs.slides for shape in slide.shapes if shape.has_text_frame
+            )
+            self.assertIn("Alasdair Macleod", text)
+            self.assertIn("bond yields and food prices", text)
+
+    def test_two_videos_in_one_channel_both_survive(self) -> None:
+        raw = (
+            "First story title\n\n"
+            "TL;DR: Alpha is the first judgment.\n\n"
+            "Key points:\n\n"
+            "Alpha fact one stays in full.\n\n"
+            "Second story title\n\n"
+            "TL;DR: Beta is the second judgment.\n\n"
+            "Key points:\n\n"
+            "Beta fact one stays in full.\n"
+        )
+        videos = cb.videos_from_section("Mario Nawfal", raw)
+        self.assertEqual([v["action_title"] for v in videos], ["First story title", "Second story title"])
+        self.assertIn("Alpha fact one stays in full.", videos[0]["key_facts"])
+        self.assertIn("Beta fact one stays in full.", videos[1]["key_facts"])
 
     def test_run_falls_back_to_digest_sections_when_model_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
