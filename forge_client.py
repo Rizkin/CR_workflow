@@ -22,7 +22,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 FORGE_URL = (os.getenv("FORGE_URL") or "http://127.0.0.1:7860").strip().rstrip("/")
-FORGE_BAT = (os.getenv("FORGE_BAT") or r"D:\stable-diffusion-webui-forge\webui-user.bat").strip()
+DEFAULT_FORGE_BAT = r"D:\stable-diffusion-webui-forge\webui-user.bat"
+FORGE_BAT = (os.getenv("FORGE_BAT") or DEFAULT_FORGE_BAT).strip()
 FORGE_WAIT_SECONDS = int(os.getenv("FORGE_WAIT_SECONDS") or "180")
 FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "180")
 # Substring matched against the Forge model list. The file must already be in
@@ -295,11 +296,27 @@ def unload_checkpoint() -> bool:
     return bool(r.ok)
 
 
+def _resolve_forge_bat() -> tuple[Path | None, str | None]:
+    """Return the bat to launch, plus a note when the .env path was unusable.
+
+    A placeholder such as D:\\path\\to\\... must not hide the real install.
+    """
+    configured = Path(FORGE_BAT).expanduser()
+    if configured.is_file():
+        return configured, None
+    fallback = Path(DEFAULT_FORGE_BAT).expanduser()
+    if fallback.is_file() and fallback != configured:
+        return fallback, f"FORGE_BAT not found: {configured}; using {fallback}"
+    return None, f"FORGE_BAT not found: {configured}"
+
+
 def _start_forge_process() -> str | None:
     """Start FORGE_BAT. Returns an error string, or None on launch."""
-    bat = Path(FORGE_BAT).expanduser()
-    if not bat.is_file():
-        return f"FORGE_BAT not found: {bat}"
+    bat, note = _resolve_forge_bat()
+    if bat is None:
+        return note
+    if note:
+        print(f"[forge] {note}")
     if sys.platform != "win32":
         return f"Forge start is Windows-only (platform={sys.platform})"
     try:

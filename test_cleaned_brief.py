@@ -427,6 +427,18 @@ class ForgeClientTests(unittest.TestCase):
         self.assertIsNone(fc._checkpoint_ready)
         fc._checkpoint_announced = False
 
+    def test_placeholder_bat_uses_the_installed_forge(self) -> None:
+        import forge_client as fc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bat = Path(tmp) / "webui-user.bat"
+            bat.write_text("@echo off\n", encoding="utf-8")
+            with patch.object(fc, "FORGE_BAT", r"D:\path\to\stable-diffusion-webui-forge\webui-user.bat"):
+                with patch.object(fc, "DEFAULT_FORGE_BAT", str(bat)):
+                    resolved, note = fc._resolve_forge_bat()
+        self.assertEqual(resolved, bat)
+        self.assertIn("path\\to\\stable-diffusion-webui-forge", note or "")
+
     def test_ensure_forge_running_warns_when_bat_missing(self) -> None:
         import forge_client as fc
 
