@@ -457,6 +457,18 @@ def _space(paragraph, *, before: float = 0, after: float = 4) -> None:
     paragraph.paragraph_format.line_spacing = 1.08
 
 
+def _keep_heading(paragraph) -> None:
+    """Keep a heading on one page and with the paragraph that follows it."""
+    paragraph.paragraph_format.keep_together = True
+    paragraph.paragraph_format.keep_with_next = True
+
+
+def _cant_split_row(row) -> None:
+    tr_pr = row._tr.get_or_add_trPr()
+    if tr_pr.find(qn("w:cantSplit")) is None:
+        tr_pr.append(OxmlElement("w:cantSplit"))
+
+
 def _shade_cell(cell, fill: str) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
     for child in list(tc_pr):
@@ -575,10 +587,12 @@ def _banner(doc: Document, lines: list[tuple[str, str, float, RGBColor, bool]]) 
             paragraph.clear()
             first = False
         _space(paragraph, before=0, after=2)
+        _keep_heading(paragraph)
         run = paragraph.add_run(text)
         _set_run_font(run, font, size, color, bold=bold)
     if first:
         main.paragraphs[0].clear()
+    _cant_split_row(table.rows[0])
 
 
 def _add_marked_lines(
@@ -599,6 +613,8 @@ def _add_marked_lines(
             paragraph.clear()
             first = False
         _space(paragraph, before=2 if not first else 0, after=3)
+        if bold:
+            _keep_heading(paragraph)
         if label_rule and bold and not allow_accent:
             _label_rule(paragraph)
         _write_marked(
@@ -637,7 +653,7 @@ def _attach_images(deck: dict) -> None:
     if "unavailable" in lowered or "did not answer" in lowered:
         return
     for item in deck["items"]:
-        png = forge_image(_image_subject(item))
+        png = forge_image(_image_subject(item), source=str(item.get("source") or ""))
         item["image_bytes"] = png
 
 
@@ -749,6 +765,7 @@ def render_docx(deck: dict, date_iso: str, path: Path) -> Path:
 
     opening = doc.add_paragraph()
     _space(opening, before=0, after=6)
+    _keep_heading(opening)
     kicker = opening.add_run("DAILY BRIEF")
     _set_run_font(kicker, BODY_FONT, 11, ACCENT_RGB, bold=True)
     _banner(
@@ -760,6 +777,7 @@ def render_docx(deck: dict, date_iso: str, path: Path) -> Path:
     )
     index_gap = doc.add_paragraph()
     _space(index_gap, before=8, after=2)
+    _keep_heading(index_gap)
     index_label = index_gap.add_run("IN THIS BRIEF")
     _set_run_font(index_label, BODY_FONT, 11, ACCENT_RGB, bold=True)
     _label_rule(index_gap)

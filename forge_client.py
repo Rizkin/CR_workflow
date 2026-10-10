@@ -30,10 +30,71 @@ FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "180")
 # because the brief images are 512×512 on a 4GB card.
 FORGE_CHECKPOINT = (os.getenv("FORGE_CHECKPOINT") or "dreamshaper").strip()
 
-STYLE_SUFFIX = (
-    "generic commercial stock photograph, empty scene, no people, no faces, "
-    "no humans, objects architecture landscape documents or infrastructure only, "
-    "natural daylight, realistic, sharp focus, wide shot, no text, no watermark, no logo"
+# One look per source section. Suffixes go straight onto the stock-photo prompt.
+# model is a substring of the Forge checkpoint list (1.5, not XL).
+STYLES: dict[str, dict[str, str]] = {
+    "editorial": {
+        "suffix": (
+            "editorial news photograph, muted color grading, overcast light, "
+            "shallow depth of field, 35mm, documentary style, no text, no faces"
+        ),
+        "model": "realistic",
+    },
+    "dusk": {
+        "suffix": (
+            "cinematic wide shot, dusk, dramatic sky, teal and orange grade, "
+            "atmospheric haze, high contrast, film still, no text, no people"
+        ),
+        "model": "realistic",
+    },
+    "war_room": {
+        "suffix": (
+            "top-down still life on a dark desk, old paper map, brass compass, "
+            "chess pieces, dramatic side light, moody, shallow focus, no text"
+        ),
+        "model": "dreamshaper",
+    },
+    "vector": {
+        "suffix": (
+            "flat vector illustration, minimal, limited palette navy and amber, "
+            "geometric shapes, isometric, clean background, no text"
+        ),
+        "model": "dreamshaper",
+        "negative_extra": "photo, realistic",
+    },
+    "duotone": {
+        "suffix": (
+            "duotone print, deep blue and red, halftone texture, bold silhouette, "
+            "poster art, high contrast, no text"
+        ),
+        "model": "dreamshaper",
+    },
+    "architectural": {
+        "suffix": (
+            "architectural photograph, government building facade, symmetrical, "
+            "golden hour, low angle, clean sky, no people, no text"
+        ),
+        "model": "realistic",
+    },
+    "archival": {
+        "suffix": (
+            "vintage archival photograph, sepia toned, film grain, faded, "
+            "1970s press photo look, no text, no faces"
+        ),
+        "model": "realistic",
+    },
+    "data": {
+        "suffix": (
+            "abstract financial visualization, glowing lines and particles, "
+            "dark background, blue and gold, depth of field, no text, no numbers"
+        ),
+        "model": "dreamshaper",
+    },
+}
+STYLE_SUFFIX = STYLES["editorial"]["suffix"]
+_PROTEST_RE = re.compile(
+    r"\b(?:protest|protests|protesting|standoff|demonstration|rally|vote chori)\b",
+    re.I,
 )
 # Faces are blocked first, at high weight. The Realistic Vision list follows.
 # Outer brackets from that list are not sent: Forge treats [ ... ] as a down-weight.
@@ -51,7 +112,8 @@ NEGATIVE_PROMPT = _NO_FACES + (
     "mutation, deformed, blurry, dehydrated, bad anatomy, bad proportions, "
     "extra limbs, cloned face, disfigured, gross proportions, malformed limbs, "
     "missing arms, missing legs, extra arms, extra legs, fused fingers, "
-    "too many fingers, long neck"
+    "too many fingers, long neck, "
+    "flag, uniform insignia, gore, explosion close-up, deformed, cartoonish, oversaturated"
 )
 # Capitalized words kept in the image prompt. Anything else in Title Case is
 # treated as a person and removed so DreamShaper is not asked to draw them.
@@ -110,6 +172,7 @@ _API_OFF = (
 _checkpoint_ready: str | None = None
 _checkpoint_announced = False
 _checkpoint_message = ""
+_loaded_needle = ""
 
 
 def list_sd_models(*, timeout: float = 15.0) -> list[dict]:
@@ -157,25 +220,44 @@ def choose_checkpoint(models: list[dict], needle: str | None = None) -> str | No
     return title or None
 
 
-def ensure_dreamshaper() -> str:
-    """Load the DreamShaper checkpoint once. Never raises.
+def style_for(source: str, text: str = "") -> dict[str, str]:
+    """Pick the section look. ThePrint protests use duotone; other items stay architectural."""
+    name = (source or "").strip().lower()
+    blob = f"{source or ''} {text or ''}"
+    if "theprint" in name or name == "the print":
+        style = STYLES["duotone"] if _PROTEST_RE.search(blob) else STYLES["architectural"]
+    elif "black swan" in name or "duran" in name:
+        style = STYLES["war_room"]
+    elif "nawfal" in name:
+        style = STYLES["dusk"]
+    elif "clearvalue" in name or "clear value" in name:
+        style = STYLES["data"]
+    elif "burning archive" in name:
+        style = STYLES["archival"]
+    else:
+        style = STYLES["editorial"]
+    return style
 
-    A missing file does not stop txt2img; Forge keeps whatever is already loaded
-    and the warning says so.
+
+def ensure_checkpoint(needle: str | None = None) -> str:
+    """Load one Forge checkpoint for this needle. Never raises.
+
+    A missing file does not stop txt2img. A later section with a different
+    needle switches once; repeat items in the same section do not reload.
     """
-    global _checkpoint_ready, _checkpoint_announced, _checkpoint_message
-    if _checkpoint_ready:
-        return f"Forge checkpoint {_checkpoint_ready}"
-    if _checkpoint_announced:
+    global _checkpoint_ready, _checkpoint_announced, _checkpoint_message, _loaded_needle
+    want = (FORGE_CHECKPOINT if needle is None else needle).strip() or FORGE_CHECKPOINT
+    key = want.lower()
+    if _checkpoint_announced and _loaded_needle == key:
         return _checkpoint_message
     models = list_sd_models()
-    title = choose_checkpoint(models)
+    title = choose_checkpoint(models, want)
     if not title:
         names = [str(m.get("model_name") or m.get("title") or "").strip() for m in models]
         shown = ", ".join(name for name in names if name) or "none listed"
         message = (
-            f"Forge has no checkpoint matching {FORGE_CHECKPOINT!r} "
-            f"(installed: {shown}). Copy the DreamShaper file into "
+            f"Forge has no checkpoint matching {want!r} "
+            f"(installed: {shown}). Copy that file into "
             r"models\Stable-diffusion. Images will use the checkpoint already loaded."
         )
     else:
@@ -193,10 +275,16 @@ def ensure_dreamshaper() -> str:
                 message = f"Forge checkpoint {title}"
             else:
                 message = f"Forge could not load {title} (HTTP {r.status_code})"
+    _loaded_needle = key
     _checkpoint_message = message
     print(f"[forge] {message}")
     _checkpoint_announced = True
     return message
+
+
+def ensure_dreamshaper() -> str:
+    """Load the DreamShaper checkpoint once. Never raises."""
+    return ensure_checkpoint(FORGE_CHECKPOINT)
 
 
 def unload_checkpoint() -> bool:
@@ -291,7 +379,7 @@ def scene_subject(text: str) -> str:
     return re.sub(r"\s+", " ", raw).strip(" .,;:—-?!'\"“”")
 
 
-def forge_image(prompt: str) -> bytes | None:
+def forge_image(prompt: str, *, source: str = "") -> bytes | None:
     """One 512×512 stock photo of the topic, with no people. Never raises."""
     title = " ".join((prompt or "").split())
     if not title:
@@ -306,11 +394,16 @@ def forge_image(prompt: str) -> bytes | None:
     if state != "ok":
         print(f"[forge] not reachable at {FORGE_URL}; no image for: {title[:80]}")
         return None
-    ensure_dreamshaper()
+    style = style_for(source, title)
+    ensure_checkpoint(style["model"])
     scene = scene_subject(title) or "papers, charts, and a map on an empty desk"
+    negative = NEGATIVE_PROMPT
+    extra = style.get("negative_extra") or ""
+    if extra:
+        negative = f"{negative}, {extra}"
     payload = {
-        "prompt": f"stock photo of {scene}, {STYLE_SUFFIX}",
-        "negative_prompt": NEGATIVE_PROMPT,
+        "prompt": f"stock photo of {scene}, {style['suffix']}",
+        "negative_prompt": negative,
         "steps": 20,
         "width": 512,
         "height": 512,

@@ -140,6 +140,9 @@ class RenderTests(unittest.TestCase):
             self.assertGreaterEqual(lowered.count("00a3e0"), 1)
             self.assertIn("051c2c", lowered)
             self.assertIn("ccecf7", lowered)
+            self.assertIn("keeplines", lowered)
+            self.assertIn("keepnext", lowered)
+            self.assertIn("cantsplit", lowered)
             self.assertIn("georgia", lowered)
             self.assertIn("calibri", lowered)
             self.assertIn(cb.SHADE.lower(), lowered)
@@ -277,18 +280,43 @@ class ForgeClientTests(unittest.TestCase):
             return Resp()
 
         with patch.object(fc, "forge_probe", return_value="ok"):
-            with patch.object(fc, "ensure_dreamshaper", return_value="Forge checkpoint dreamshaper_8.safetensors"):
+            with patch.object(fc, "ensure_checkpoint", return_value="Forge checkpoint dreamshaper_8.safetensors") as load:
                 with patch.object(fc.requests, "post", side_effect=post):
-                    png = fc.forge_image("Medicare clinic paperwork on a desk")
+                    png = fc.forge_image(
+                        "Medicare clinic paperwork on a desk",
+                        source="ClearValue Tax",
+                    )
         self.assertTrue(png)
+        load.assert_called_once_with("dreamshaper")
         self.assertIn("stock photo of Medicare clinic paperwork", captured["json"]["prompt"])
-        self.assertIn("no people", captured["json"]["prompt"])
-        self.assertIn("no faces", captured["json"]["prompt"])
+        self.assertIn("glowing lines and particles", captured["json"]["prompt"])
+        self.assertIn("no text", captured["json"]["prompt"])
         neg = captured["json"]["negative_prompt"]
         self.assertIn("(face:1.6)", neg)
         self.assertIn("(deformed iris, deformed pupils", neg)
-        self.assertTrue(neg.endswith("long neck"))
+        self.assertIn("long neck", neg)
+        self.assertIn("flag", neg)
+        self.assertIn("uniform insignia", neg)
+        self.assertIn("gore", neg)
+        self.assertTrue(neg.endswith("oversaturated"))
         self.assertNotIn("[", neg)
+
+    def test_section_styles(self) -> None:
+        import forge_client as fc
+
+        self.assertEqual(fc.style_for("ThePrint", "Delhi garbage collection")["model"], "realistic")
+        self.assertIn("government building", fc.style_for("ThePrint", "Madras HC judgment")["suffix"])
+        self.assertIn("duotone", fc.style_for("ThePrint", "MPs hold a protest at Vijay Chowk")["suffix"])
+        self.assertIn("duotone", fc.style_for("ThePrint", "Opposition vote chori campaign")["suffix"])
+        self.assertIn("chess pieces", fc.style_for("Looking for Black Swans", "trade deficit")["suffix"])
+        self.assertIn("chess pieces", fc.style_for("The Duran", "NATO and Ukraine")["suffix"])
+        self.assertEqual(fc.style_for("Looking for Black Swans")["model"], "dreamshaper")
+        self.assertIn("cinematic wide shot", fc.style_for("Mario Nawfal", "tankers")["suffix"])
+        self.assertEqual(fc.style_for("Mario Nawfal")["model"], "realistic")
+        self.assertIn("glowing lines", fc.style_for("ClearValue Tax", "Medicare")["suffix"])
+        self.assertIn("sepia", fc.style_for("The Burning Archive", "anniversary")["suffix"])
+        self.assertIn("editorial news photograph", fc.style_for("X desk", "gold")["suffix"])
+        self.assertIn("photo, realistic", fc.STYLES["vector"]["negative_extra"])
 
     def test_scene_subject_drops_people_and_keeps_the_topic(self) -> None:
         import forge_client as fc
@@ -347,6 +375,7 @@ class ForgeClientTests(unittest.TestCase):
         fc._checkpoint_ready = None
         fc._checkpoint_announced = False
         fc._checkpoint_message = ""
+        fc._loaded_needle = ""
         models = [
             {
                 "title": "dreamshaper_8.safetensors [ccc]",
@@ -374,6 +403,7 @@ class ForgeClientTests(unittest.TestCase):
         fc._checkpoint_ready = None
         fc._checkpoint_announced = False
         fc._checkpoint_message = ""
+        fc._loaded_needle = ""
 
     def test_missing_dreamshaper_reports_installed_models(self) -> None:
         import forge_client as fc
@@ -381,6 +411,7 @@ class ForgeClientTests(unittest.TestCase):
         fc._checkpoint_ready = None
         fc._checkpoint_announced = False
         fc._checkpoint_message = ""
+        fc._loaded_needle = ""
         models = [{"title": "Realistic_Vision.safetensors", "model_name": "Realistic_Vision", "filename": "Realistic_Vision.safetensors"}]
         with patch.object(fc, "list_sd_models", return_value=models):
             status = fc.ensure_dreamshaper()
