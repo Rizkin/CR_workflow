@@ -282,11 +282,33 @@ class ForgeClientTests(unittest.TestCase):
                     png = fc.forge_image("Medicare clinic paperwork on a desk")
         self.assertTrue(png)
         self.assertIn("stock photo of Medicare clinic paperwork", captured["json"]["prompt"])
-        self.assertIn("professional stock photograph", captured["json"]["prompt"])
+        self.assertIn("no people", captured["json"]["prompt"])
+        self.assertIn("no faces", captured["json"]["prompt"])
         neg = captured["json"]["negative_prompt"]
-        self.assertTrue(neg.startswith("(deformed iris, deformed pupils"))
+        self.assertIn("(face:1.6)", neg)
+        self.assertIn("(deformed iris, deformed pupils", neg)
         self.assertTrue(neg.endswith("long neck"))
         self.assertNotIn("[", neg)
+
+    def test_scene_subject_drops_people_and_keeps_the_topic(self) -> None:
+        import forge_client as fc
+
+        medicare = fc.scene_subject("Trump's New $90 Medicare Payments — Who Qualifies?")
+        self.assertNotIn("Trump", medicare)
+        self.assertIn("Medicare", medicare)
+        self.assertIn("$90", medicare)
+
+        prices = fc.scene_subject("Alasdair Macleod treats food prices as the binding constraint.")
+        self.assertNotIn("Alasdair", prices)
+        self.assertNotIn("Macleod", prices)
+        self.assertIn("food prices", prices)
+
+        sea = fc.scene_subject("Traffic through the Red Sea is the risk.")
+        self.assertIn("Red Sea", sea)
+
+        payment = fc.scene_subject("Seniors can claim the new payment.")
+        self.assertNotIn("Seniors", payment)
+        self.assertIn("payment", payment)
 
     def test_choose_checkpoint_prefers_dreamshaper_8_over_xl_and_realistic(self) -> None:
         import forge_client as fc

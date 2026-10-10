@@ -31,13 +31,19 @@ FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "180")
 FORGE_CHECKPOINT = (os.getenv("FORGE_CHECKPOINT") or "dreamshaper").strip()
 
 STYLE_SUFFIX = (
-    "professional stock photograph, photojournalism, natural daylight, "
-    "realistic, sharp focus, wide environmental scene, no text, no watermark, "
-    "no logo, no recognizable celebrity"
+    "generic commercial stock photograph, empty scene, no people, no faces, "
+    "no humans, objects architecture landscape documents or infrastructure only, "
+    "natural daylight, realistic, sharp focus, wide shot, no text, no watermark, no logo"
 )
-# Realistic Vision negative. Outer brackets from the brief are not sent:
-# Forge treats [ ... ] as a down-weight and would soften the whole list.
-NEGATIVE_PROMPT = (
+# Faces are blocked first, at high weight. The Realistic Vision list follows.
+# Outer brackets from that list are not sent: Forge treats [ ... ] as a down-weight.
+_NO_FACES = (
+    "(person:1.5), (people:1.5), (human:1.5), (humans:1.5), (face:1.6), "
+    "(faces:1.6), (portrait:1.5), (headshot:1.5), (man:1.4), (woman:1.4), "
+    "(child:1.4), (crowd:1.4), (celebrity:1.4), (body:1.4), (skin:1.3), "
+    "(eyes:1.3), (hands:1.3), "
+)
+NEGATIVE_PROMPT = _NO_FACES + (
     "(deformed iris, deformed pupils, semi-realistic, cgi, 3d, render, sketch, "
     "cartoon, drawing, anime:1.4), text, close up, cropped, out of frame, "
     "worst quality, low quality, jpeg artifacts, ugly, duplicate, morbid, "
@@ -46,6 +52,30 @@ NEGATIVE_PROMPT = (
     "extra limbs, cloned face, disfigured, gross proportions, malformed limbs, "
     "missing arms, missing legs, extra arms, extra legs, fused fingers, "
     "too many fingers, long neck"
+)
+# Capitalized words kept in the image prompt. Anything else in Title Case is
+# treated as a person and removed so DreamShaper is not asked to draw them.
+_SCENE_KEEP = frozenset(
+    {
+        "africa", "african", "america", "american", "arabia", "asia", "asian",
+        "beijing", "china", "congress", "darjeeling", "delhi", "europe", "european",
+        "gaza", "gorkhaland", "hormuz", "houthi", "houthis", "india", "iran",
+        "israel", "london", "madras", "manipur", "marxism", "marxist", "medicare",
+        "moscow", "nato", "pakistan", "parliament", "red", "russia", "saudi",
+        "sea", "strait", "street", "taiwan", "ukraine", "wall", "washington",
+    }
+)
+_SCENE_STOP = frozenset({"a", "an", "the", "this", "that", "these", "those"})
+_MULTI_NAME = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")
+_CAP_WORD = re.compile(r"\b[A-Z][a-z]+(?:['’]s)?\b")
+_HUMAN_WORD = re.compile(
+    r"\b(?:people|person|persons|human|humans|man|men|woman|women|child|children|"
+    r"senior|seniors|soldier|soldiers|troop|troops|protester|protesters|crowd|crowds|"
+    r"worker|workers|president|presidents|minister|ministers|prince|princes|"
+    r"analyst|analysts|diplomat|diplomats|police|officer|officers|personnel|"
+    r"refugee|refugees|citizen|citizens|voter|voters|celebrity|celebrities|"
+    r"portrait|portraits|face|faces|headshot|headshots|body|bodies)\b",
+    re.I,
 )
 
 
@@ -237,8 +267,32 @@ def ensure_forge_running(*, unload: bool = True) -> str:
     )
 
 
+def scene_subject(text: str) -> str:
+    """Topic words for a stock photo, with people and their names removed."""
+    raw = " ".join((text or "").split())
+
+    def multi_repl(match: re.Match[str]) -> str:
+        kept = [
+            word
+            for word in match.group(0).split()
+            if word.lower() in _SCENE_KEEP or word.lower() in _SCENE_STOP
+        ]
+        return " ".join(kept) if kept else " "
+
+    def cap_repl(match: re.Match[str]) -> str:
+        stem = re.sub(r"['’]s$", "", match.group(0)).lower()
+        if stem in _SCENE_KEEP or stem in _SCENE_STOP:
+            return match.group(0)
+        return " "
+
+    raw = _MULTI_NAME.sub(multi_repl, raw)
+    raw = _CAP_WORD.sub(cap_repl, raw)
+    raw = _HUMAN_WORD.sub(" ", raw)
+    return re.sub(r"\s+", " ", raw).strip(" .,;:—-?!'\"“”")
+
+
 def forge_image(prompt: str) -> bytes | None:
-    """One 512×512 stock photo for the item text. Returns PNG bytes or None. Never raises."""
+    """One 512×512 stock photo of the topic, with no people. Never raises."""
     title = " ".join((prompt or "").split())
     if not title:
         return None
@@ -253,8 +307,9 @@ def forge_image(prompt: str) -> bytes | None:
         print(f"[forge] not reachable at {FORGE_URL}; no image for: {title[:80]}")
         return None
     ensure_dreamshaper()
+    scene = scene_subject(title) or "papers, charts, and a map on an empty desk"
     payload = {
-        "prompt": f"stock photo of {title}, {STYLE_SUFFIX}",
+        "prompt": f"stock photo of {scene}, {STYLE_SUFFIX}",
         "negative_prompt": NEGATIVE_PROMPT,
         "steps": 20,
         "width": 512,
