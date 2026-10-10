@@ -253,6 +253,51 @@ class ForgeClientTests(unittest.TestCase):
                 status = fc.ensure_forge_running()
         self.assertIn("unavailable", status.lower())
 
+    def test_image_step_leaves_checkpoint_loaded(self) -> None:
+        import forge_client as fc
+
+        with patch.object(fc, "forge_reachable", return_value=True):
+            with patch.object(fc, "unload_checkpoint") as unload:
+                status = fc.ensure_forge_running(unload=False)
+        unload.assert_not_called()
+        self.assertIn("Forge up", status)
+
+    def test_starts_bat_once_when_port_is_closed(self) -> None:
+        import forge_client as fc
+
+        seen = {"n": 0}
+
+        def reachable(*_a, **_k) -> bool:
+            seen["n"] += 1
+            return seen["n"] > 1
+
+        with patch.object(fc, "forge_reachable", side_effect=reachable):
+            with patch.object(fc, "_start_forge_process", return_value=None) as start:
+                with patch.object(fc, "unload_checkpoint") as unload:
+                    status = fc.ensure_forge_running(unload=False)
+        start.assert_called_once()
+        unload.assert_not_called()
+        self.assertIn("Forge started", status)
+
+
+class AttachImagesTests(unittest.TestCase):
+    def test_attach_images_starts_forge_without_unloading(self) -> None:
+        deck = {"items": [{"action_title": "One"}, {"action_title": "Two"}]}
+        with patch.object(cb, "ensure_forge_running", return_value="Forge started at http://127.0.0.1:7860") as ensure:
+            with patch.object(cb, "forge_image", return_value=b"png") as img:
+                cb._attach_images(deck)
+        ensure.assert_called_once_with(unload=False)
+        self.assertEqual(img.call_count, 2)
+        self.assertEqual(deck["items"][0]["image_bytes"], b"png")
+
+    def test_attach_images_skips_when_forge_stays_down(self) -> None:
+        deck = {"items": [{"action_title": "One"}, {"action_title": "Two"}]}
+        with patch.object(cb, "ensure_forge_running", return_value="Forge unavailable (missing bat); slides will ship without images"):
+            with patch.object(cb, "forge_image") as img:
+                cb._attach_images(deck)
+        img.assert_not_called()
+        self.assertIsNone(deck["items"][0].get("image_bytes"))
+
 
 if __name__ == "__main__":
     unittest.main()

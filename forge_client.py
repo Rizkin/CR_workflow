@@ -23,7 +23,7 @@ load_dotenv()
 FORGE_URL = (os.getenv("FORGE_URL") or "http://127.0.0.1:7860").strip().rstrip("/")
 FORGE_BAT = (os.getenv("FORGE_BAT") or r"D:\stable-diffusion-webui-forge\webui-user.bat").strip()
 FORGE_WAIT_SECONDS = int(os.getenv("FORGE_WAIT_SECONDS") or "180")
-FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "90")
+FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "180")
 
 STYLE_SUFFIX = (
     "editorial photograph, clean composition, no text, no watermark, "
@@ -72,12 +72,16 @@ def _start_forge_process() -> str | None:
     return None
 
 
-def ensure_forge_running() -> str:
-    """Phase 0: probe, start the bat if down, wait, unload the checkpoint.
+def ensure_forge_running(*, unload: bool = True) -> str:
+    """Probe port 7860, start FORGE_BAT if it is down, wait until the API answers.
 
+    unload=True drops the checkpoint so Whisper/Ollama can use the GPU.
+    The image step calls this with unload=False so the next txt2img can load it.
     Never raises. Missing bat / port never opens → warning string; job continues.
     """
     if forge_reachable():
+        if not unload:
+            return f"Forge up at {FORGE_URL}"
         if unload_checkpoint():
             return f"Forge up at {FORGE_URL}; checkpoint unloaded"
         return f"Forge up at {FORGE_URL}; unload-checkpoint failed (continuing)"
@@ -89,6 +93,8 @@ def ensure_forge_running() -> str:
     deadline = time.monotonic() + max(15, FORGE_WAIT_SECONDS)
     while time.monotonic() < deadline:
         if forge_reachable():
+            if not unload:
+                return f"Forge started at {FORGE_URL}"
             if unload_checkpoint():
                 return f"Forge started at {FORGE_URL}; checkpoint unloaded"
             return f"Forge started at {FORGE_URL}; unload-checkpoint failed (continuing)"
@@ -116,7 +122,6 @@ def forge_image(prompt: str) -> bytes | None:
         "batch_size": 1,
         "n_iter": 1,
         "cfg_scale": 7,
-        "sampler_name": "Euler a",
     }
     try:
         r = requests.post(

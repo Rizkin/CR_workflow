@@ -29,7 +29,7 @@ from brief_core import (
     parse_digest_docx,
     strip_metadata_from_text,
 )
-from forge_client import forge_image
+from forge_client import ensure_forge_running, forge_image
 from llm_client import LlmError, openrouter_chat
 
 ROOT = Path(__file__).resolve().parent
@@ -525,6 +525,11 @@ def _body_style(*, color: RGBColor | None = None) -> dict:
 
 
 def _attach_images(deck: dict) -> None:
+    status = ensure_forge_running(unload=False)
+    print(f"[forge] {status}")
+    lowered = status.lower()
+    if "unavailable" in lowered or "did not answer" in lowered:
+        return
     for item in deck["items"]:
         png = forge_image(item.get("action_title") or "")
         item["image_bytes"] = png

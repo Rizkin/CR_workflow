@@ -24,7 +24,7 @@ copy env.example .env   # once; then fill key values in .env (never commit it)
 | `.\.venv\Scripts\python.exe tweet_pull.py --date 2026-08-25` | X desk only: last_tweets → `summaries/X desk/20260825_tweets.md` |
 | `.\.venv\Scripts\python.exe test_tweet_pull.py` | Tweet list/window/classify/cap/digest unit tests (mocked HTTP) |
 | `.\.venv\Scripts\python.exe yt_summarize.py --digest --date 2026-08-25` | Rebuild digest from on-disk summaries |
-| `.\.venv\Scripts\python.exe cleaned_brief.py summaries\digest_20260825.docx` | Cleaned `.pptx` only (no YouTube). Needs `OPENROUTER_API_KEY` |
+| `.\.venv\Scripts\python.exe cleaned_brief.py summaries\digest_20260825.docx` | Cleaned `.pptx` only (no YouTube). Starts Forge if port 7860 is closed. OpenRouter only if `CLEANED_BRIEF_ENRICH=1` |
 | `.\.venv\Scripts\python.exe analyst_brief.py summaries\digest_20260825.docx` | Older Word brief (not used by the 7:00 a.m. job) |
 | `.\.venv\Scripts\python.exe test_token_usage.py` | IST window + CSV unit tests |
 | `.\.venv\Scripts\python.exe test_captions.py` | Caption 429 vs missing-track classification; Whisper provider order |
@@ -64,7 +64,7 @@ Never run Whisper, Ollama, and the Forge checkpoint on the GPU at the same time.
 1. **Captions** — all videos, no GPU.
 2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
 3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1).
-4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: **one slide per digest video**, using that video’s own title, TL;DR, and key points (not a model rewrite that drops channels). Long videos continue on extra slides. One local Forge 512×512 image per video. A failed image drops that picture only and is logged. Set `CLEANED_BRIEF_ENRICH=1` to let `CLEANED_BRIEF_MODEL` add So-what lines without removing digest text.
+4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: **one slide per digest video**, using that video’s own title, TL;DR, and key points (not a model rewrite that drops channels). Long videos continue on extra slides. The image step calls Forge again with the checkpoint left loaded (Phase 0 had unloaded it) and requests one 512×512 image per video. A direct `cleaned_brief.py` run starts `webui-user.bat` itself when port 7860 is closed. A failed image drops that picture only and is logged. Set `CLEANED_BRIEF_ENRICH=1` to let `CLEANED_BRIEF_MODEL` add So-what lines without removing digest text.
 
 Keep the Ollama Windows app / `ollama serve` running overnight. Forge can stay up with the checkpoint unloaded, or the job will cold-start `webui-user.bat` (no `--autolaunch`). Keep numpy at 1.26.2 in the Forge venv. Laptop AC + logged-on policy is unchanged.
 
@@ -156,8 +156,8 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 **Local Forge images (cleaned brief)**
 
 - `FORGE_URL` (default `http://127.0.0.1:7860`)
-- `FORGE_BAT` (default `D:\stable-diffusion-webui-forge\webui-user.bat`) — Phase 0 starts this when the port is closed
-- `FORGE_WAIT_SECONDS` (default 180), `FORGE_IMAGE_TIMEOUT` (default 90)
+- `FORGE_BAT` (default `D:\stable-diffusion-webui-forge\webui-user.bat`) — Phase 0 and `cleaned_brief.py` start this when the port is closed
+- `FORGE_WAIT_SECONDS` (default 180), `FORGE_IMAGE_TIMEOUT` (default 180). The first image reloads the ~2.1GB checkpoint, so the image timeout matches the cold-start wait.
 
 **X / twitterapi.io (required for tweet pull)**
 
