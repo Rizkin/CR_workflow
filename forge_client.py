@@ -3,7 +3,7 @@
 Forge lives outside this repo at FORGE_BAT (default
 D:\\stable-diffusion-webui-forge\\webui-user.bat). This module only calls the
 local API. A down server or a failed image never raises — callers get None /
-a warning string and still write the pptx.
+a warning string and still write the docx.
 """
 
 from __future__ import annotations
@@ -26,12 +26,21 @@ FORGE_WAIT_SECONDS = int(os.getenv("FORGE_WAIT_SECONDS") or "180")
 FORGE_IMAGE_TIMEOUT = int(os.getenv("FORGE_IMAGE_TIMEOUT") or "180")
 
 STYLE_SUFFIX = (
-    "editorial photograph, clean composition, no text, no watermark, "
-    "no logo, no named person, no face close-up"
+    "professional stock photograph, photojournalism, natural daylight, "
+    "realistic, sharp focus, wide environmental scene, no text, no watermark, "
+    "no logo, no recognizable celebrity"
 )
+# Realistic Vision negative. Outer brackets from the brief are not sent:
+# Forge treats [ ... ] as a down-weight and would soften the whole list.
 NEGATIVE_PROMPT = (
-    "text, watermark, logo, caption, title, words, letters, signature, "
-    "portrait, face, celebrity, named person, blurry, low quality"
+    "(deformed iris, deformed pupils, semi-realistic, cgi, 3d, render, sketch, "
+    "cartoon, drawing, anime:1.4), text, close up, cropped, out of frame, "
+    "worst quality, low quality, jpeg artifacts, ugly, duplicate, morbid, "
+    "mutilated, extra fingers, mutated hands, poorly drawn hands, poorly drawn face, "
+    "mutation, deformed, blurry, dehydrated, bad anatomy, bad proportions, "
+    "extra limbs, cloned face, disfigured, gross proportions, malformed limbs, "
+    "missing arms, missing legs, extra arms, extra legs, fused fingers, "
+    "too many fingers, long neck"
 )
 
 
@@ -59,7 +68,7 @@ def forge_reachable(*, timeout: float = 5.0) -> bool:
 _API_OFF = (
     "Forge unavailable (REST API is off). Add --api to COMMANDLINE_ARGS in "
     "webui-user.bat (for example --xformers --always-low-vram --api) and restart Forge. "
-    "Slides will ship without images"
+    "The brief will ship without images"
 )
 
 
@@ -111,7 +120,7 @@ def ensure_forge_running(*, unload: bool = True) -> str:
 
     err = _start_forge_process()
     if err:
-        return f"Forge unavailable ({err}); slides will ship without images"
+        return f"Forge unavailable ({err}); the brief will ship without images"
 
     deadline = time.monotonic() + max(15, FORGE_WAIT_SECONDS)
     while time.monotonic() < deadline:
@@ -127,12 +136,12 @@ def ensure_forge_running(*, unload: bool = True) -> str:
         time.sleep(3)
     return (
         f"Forge did not answer at {FORGE_URL} within {FORGE_WAIT_SECONDS}s; "
-        "slides will ship without images"
+        "the brief will ship without images"
     )
 
 
 def forge_image(prompt: str) -> bytes | None:
-    """One 512×512 txt2img. Returns PNG bytes or None. Never raises."""
+    """One 512×512 stock photo for the item text. Returns PNG bytes or None. Never raises."""
     title = " ".join((prompt or "").split())
     if not title:
         return None
@@ -147,7 +156,7 @@ def forge_image(prompt: str) -> bytes | None:
         print(f"[forge] not reachable at {FORGE_URL}; no image for: {title[:80]}")
         return None
     payload = {
-        "prompt": f"{title}, {STYLE_SUFFIX}",
+        "prompt": f"stock photo of {title}, {STYLE_SUFFIX}",
         "negative_prompt": NEGATIVE_PROMPT,
         "steps": 20,
         "width": 512,

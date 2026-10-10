@@ -186,7 +186,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
       3 summarize (Ollama)
       3b X desk tweets (twitterapi.io + Ollama)
       3c digest (Ollama; skipped when newly_summarized < 1)
-      4 unload Ollama → cleaned brief (OpenRouter JSON + local Forge images → pptx)
+      4 unload Ollama → cleaned brief (digest text + local Forge stock photos → docx)
       5 Telegram + token CSV (CPU; CSV flushed in main)
     """
     reset_usage()
@@ -210,7 +210,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         f"listing window {win_start.strftime('%Y-%m-%d %H:%M')} <= t < "
         f"{win_end.strftime('%Y-%m-%d %H:%M')} IST ({DEFAULT_LOOKBACK_DAYS} day(s)) | "
         f"outputs digest_{content_day.strftime('%Y%m%d')}.md/.docx, "
-        f"cleaned-{content_day.isoformat()}.pptx | model={ns.model}"
+        f"cleaned-{content_day.isoformat()}.docx | model={ns.model}"
     )
     log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
     rc, newly = yts.run_channels_file(ns, auto_digest=False)

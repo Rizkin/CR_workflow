@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Digest .docx → cleaned-YYYY-MM-DD.pptx.
+"""Digest .docx → cleaned-YYYY-MM-DD.docx.
 
 The writing rules live in prompts/daily_brief.txt. This module asks
 OpenRouter (Qwen3.5 Flash by default) for JSON, drops proper names that are
-not in the digest, draws a navy/accent deck, and optionally places one local
-Forge image per item. A failed model call or a down Forge never blocks the
-file — Telegram still gets a pptx.
+not in the digest, draws a navy/accent Word brief, and optionally places one
+local Forge stock photo per item. A failed model call or a down Forge never
+blocks the file — Telegram still gets the docx.
 """
 
 from __future__ import annotations
@@ -16,12 +16,10 @@ import os
 import re
 from pathlib import Path
 
-from pptx import Presentation
-from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
-from pptx.oxml.ns import qn
-from pptx.util import Inches, Pt
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 
 from brief_core import (
     BriefError,
@@ -36,20 +34,22 @@ ROOT = Path(__file__).resolve().parent
 PROMPT_PATH = ROOT / "prompts" / "daily_brief.txt"
 CLEANED_MODEL = os.getenv("CLEANED_BRIEF_MODEL", "qwen/qwen3.5-flash-02-23").strip()
 
-NAVY = RGBColor(0x05, 0x1C, 0x2C)
+NAVY_HEX = "051C2C"
 ACCENT = "00A3E0"
+SO_WHAT_HEX = "CCECF7"
+PHOTO_WELL = "F4F7F8"
+SHADE = "E8ECF0"
+
+NAVY = RGBColor(0x05, 0x1C, 0x2C)
 ACCENT_RGB = RGBColor(0x00, 0xA3, 0xE0)
 BODY = RGBColor(0x1C, 0x28, 0x30)
 MUTED = RGBColor(0x5C, 0x6B, 0x73)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
-SHADE = "E8ECF0"
-SO_WHAT_FILL = RGBColor(0xCC, 0xEC, 0xF7)
 
 TITLE_FONT = "Georgia"
 BODY_FONT = "Calibri"
-
-SLIDE_W = Inches(13.333)
-SLIDE_H = Inches(7.5)
+PAGE_INNER = 7.0
+RAIL = 0.12
 
 _NUM_RE = re.compile(
     r"(?:\$[\d,.]+(?:-\d[\d,.]*)?(?:/[A-Za-z]+)?|"
@@ -63,7 +63,7 @@ class CleanedBriefError(BriefError):
 
 
 def cleaned_output_path(digest_path: Path, date_iso: str) -> Path:
-    return digest_path.parent / f"cleaned-{date_iso}.pptx"
+    return digest_path.parent / f"cleaned-{date_iso}.docx"
 
 
 def load_prompt() -> str:
@@ -323,7 +323,7 @@ def deck_from_digest(parsed) -> dict:
 
 
 def fallback_deck(parsed) -> dict:
-    """One slide per digest section when the model call or grounding yields nothing."""
+    """One section when the model call or grounding yields nothing."""
     items: list[dict] = []
     for section in parsed.sections:
         body = strip_metadata_from_text(section.raw_text) or section.raw_text or ""
@@ -368,30 +368,28 @@ def fallback_deck(parsed) -> dict:
     return {"governing_thought": items[0]["action_title"], "items": items}
 
 
-def _set_run_font(run, name: str, size: Pt, color: RGBColor, *, bold: bool = False) -> None:
+def _set_run_font(run, name: str, size_pt: float, color: RGBColor, *, bold: bool = False) -> None:
     run.font.name = name
-    run.font.size = size
-    run.font.bold = bold
-    run.font.italic = False
+    run.font.size = Pt(size_pt)
+    run.bold = bold
+    run.italic = False
     run.font.color.rgb = color
-    r_pr = run._r.get_or_add_rPr()
-    for tag in ("a:latin", "a:cs", "a:ea"):
-        node = r_pr.find(qn(tag))
-        if node is None:
-            node = r_pr.makeelement(qn(tag), {"typeface": name})
-            r_pr.append(node)
-        else:
-            node.set("typeface", name)
+    r_pr = run._element.get_or_add_rPr()
+    r_fonts = r_pr.find(qn("w:rFonts"))
+    if r_fonts is None:
+        r_fonts = OxmlElement("w:rFonts")
+        r_pr.insert(0, r_fonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        r_fonts.set(qn(attr), name)
 
 
-def _highlight_run(run, hex_color: str) -> None:
-    r_pr = run._r.get_or_add_rPr()
-    for child in list(r_pr):
-        if child.tag == qn("a:highlight"):
-            r_pr.remove(child)
-    highlight = r_pr.makeelement(qn("a:highlight"), {})
-    highlight.append(highlight.makeelement(qn("a:srgbClr"), {"val": hex_color}))
-    r_pr.append(highlight)
+def _shade_run(run, fill: str) -> None:
+    r_pr = run._element.get_or_add_rPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill)
+    r_pr.append(shd)
 
 
 def _mark_spans(text: str, accent: str, shaded: list[str], *, allow_accent: bool) -> list[tuple[str, str]]:
@@ -437,91 +435,199 @@ def _write_marked(
     shaded: list[str],
     accent_state: dict,
     font_name: str,
-    font_size: Pt,
+    size_pt: float,
     color: RGBColor,
     bold: bool = False,
     allow_accent: bool = False,
 ) -> None:
     use_accent = allow_accent and not accent_state["used"]
     for kind, piece in _mark_spans(text, accent, shaded, allow_accent=use_accent):
-        run = paragraph.add_run()
-        run.text = piece
+        run = paragraph.add_run(piece)
         run_color = ACCENT_RGB if kind == "accent" else color
-        _set_run_font(run, font_name, font_size, run_color, bold=bold or kind == "accent")
+        _set_run_font(run, font_name, size_pt, run_color, bold=bold or kind == "accent")
         if kind == "accent":
             accent_state["used"] = True
         elif kind == "shade":
-            _highlight_run(run, SHADE)
+            _shade_run(run, SHADE)
 
 
-def _white_slide(prs: Presentation):
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    fill = slide.background.fill
-    fill.solid()
-    fill.fore_color.rgb = WHITE
-    return slide
+def _space(paragraph, *, before: float = 0, after: float = 4) -> None:
+    paragraph.paragraph_format.space_before = Pt(before)
+    paragraph.paragraph_format.space_after = Pt(after)
+    paragraph.paragraph_format.line_spacing = 1.08
 
 
-def _rect(slide, left, top, width, height, *, fill: RGBColor, line: RGBColor | None = None, line_pt: float = 0):
-    shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, left, top, width, height)
-    shape.fill.solid()
-    shape.fill.fore_color.rgb = fill
-    if line is None:
-        shape.line.fill.background()
-    else:
-        shape.line.color.rgb = line
-        shape.line.width = Pt(line_pt)
-    shape.shadow.inherit = False
-    return shape
+def _shade_cell(cell, fill: str) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    for child in list(tc_pr):
+        if child.tag == qn("w:shd"):
+            tc_pr.remove(child)
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill)
+    tc_pr.append(shd)
 
 
-def _box(slide, left, top, width, height):
-    shape = slide.shapes.add_textbox(left, top, width, height)
-    frame = shape.text_frame
-    frame.clear()
-    frame.word_wrap = True
-    frame.auto_size = None
-    frame.margin_left = Inches(0.08)
-    frame.margin_right = Inches(0.08)
-    frame.margin_top = Inches(0.04)
-    frame.margin_bottom = Inches(0.04)
-    return frame
+def _cell_margins(cell, *, top: int = 80, bottom: int = 80, left: int = 140, right: int = 120) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    for child in list(tc_pr):
+        if child.tag == qn("w:tcMar"):
+            tc_pr.remove(child)
+    tc_mar = OxmlElement("w:tcMar")
+    for edge, val in (("top", top), ("left", left), ("bottom", bottom), ("right", right)):
+        node = OxmlElement(f"w:{edge}")
+        node.set(qn("w:w"), str(val))
+        node.set(qn("w:type"), "dxa")
+        tc_mar.append(node)
+    tc_pr.append(tc_mar)
 
 
-def _fill_frame(frame, lines: list[tuple[str, dict, bool]], *, accent: str, shaded: list[str], accent_state: dict) -> None:
+def _valign(cell, val: str) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    align = OxmlElement("w:vAlign")
+    align.set(qn("w:val"), val)
+    tc_pr.append(align)
+
+
+def _cell_width(cell, inches: float) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    tc_w = OxmlElement("w:tcW")
+    tc_w.set(qn("w:w"), str(int(inches * 1440)))
+    tc_w.set(qn("w:type"), "dxa")
+    tc_pr.append(tc_w)
+
+
+def _prepare_table(table, widths: list[float]) -> None:
+    table.autofit = False
+    tbl = table._tbl
+    tbl_pr = tbl.tblPr
+    tbl_w = OxmlElement("w:tblW")
+    tbl_w.set(qn("w:w"), str(int(sum(widths) * 1440)))
+    tbl_w.set(qn("w:type"), "dxa")
+    tbl_pr.append(tbl_w)
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{edge}")
+        el.set(qn("w:val"), "nil")
+        borders.append(el)
+    tbl_pr.append(borders)
+    grid = tbl.find(qn("w:tblGrid"))
+    if grid is not None:
+        tbl.remove(grid)
+    grid = OxmlElement("w:tblGrid")
+    for width in widths:
+        col = OxmlElement("w:gridCol")
+        col.set(qn("w:w"), str(int(width * 1440)))
+        grid.append(col)
+    tbl_pr.addnext(grid)
+    for cell, width in zip(table.rows[0].cells, widths):
+        _cell_width(cell, width)
+
+
+def _callout_border(cell) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    borders = OxmlElement("w:tcBorders")
+    for edge, spec in (
+        ("top", ("single", "8", ACCENT)),
+        ("left", ("single", "20", ACCENT)),
+        ("bottom", ("single", "8", ACCENT)),
+        ("right", ("nil", "0", "auto")),
+    ):
+        el = OxmlElement(f"w:{edge}")
+        val, sz, color = spec
+        el.set(qn("w:val"), val)
+        el.set(qn("w:sz"), sz)
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), color)
+        borders.append(el)
+    tc_pr.append(borders)
+
+
+def _label_rule(paragraph) -> None:
+    p_pr = paragraph._p.get_or_add_pPr()
+    p_bdr = OxmlElement("w:pBdr")
+    bottom = OxmlElement("w:bottom")
+    bottom.set(qn("w:val"), "single")
+    bottom.set(qn("w:sz"), "6")
+    bottom.set(qn("w:space"), "1")
+    bottom.set(qn("w:color"), ACCENT)
+    p_bdr.append(bottom)
+    p_pr.append(p_bdr)
+
+
+def _banner(doc: Document, lines: list[tuple[str, str, float, RGBColor, bool]]) -> None:
+    table = doc.add_table(rows=1, cols=2)
+    _prepare_table(table, [RAIL, PAGE_INNER - RAIL])
+    rail, main = table.rows[0].cells
+    _shade_cell(rail, ACCENT)
+    _shade_cell(main, NAVY_HEX)
+    _cell_margins(rail, top=40, bottom=40, left=0, right=0)
+    _cell_margins(main, top=100, bottom=90, left=160, right=140)
+    _valign(rail, "center")
+    _valign(main, "center")
     first = True
-    for text, style, allow_accent in lines:
+    for text, font, size, color, bold in lines:
         if not text:
             continue
+        paragraph = main.paragraphs[0] if first else main.add_paragraph()
         if first:
-            paragraph = frame.paragraphs[0]
             paragraph.clear()
             first = False
-        else:
-            paragraph = frame.add_paragraph()
-        paragraph.alignment = PP_ALIGN.LEFT
-        paragraph.space_before = Pt(0)
-        paragraph.space_after = Pt(3)
+        _space(paragraph, before=0, after=2)
+        run = paragraph.add_run(text)
+        _set_run_font(run, font, size, color, bold=bold)
+    if first:
+        main.paragraphs[0].clear()
+
+
+def _add_marked_lines(
+    cell,
+    lines: list[tuple[str, str, float, RGBColor, bool, bool]],
+    *,
+    accent: str,
+    shaded: list[str],
+    accent_state: dict,
+    label_rule: bool = False,
+) -> None:
+    first = True
+    for text, font, size, color, bold, allow_accent in lines:
+        if not text:
+            continue
+        paragraph = cell.paragraphs[0] if first else cell.add_paragraph()
+        if first:
+            paragraph.clear()
+            first = False
+        _space(paragraph, before=2 if not first else 0, after=3)
+        if label_rule and bold and not allow_accent:
+            _label_rule(paragraph)
         _write_marked(
             paragraph,
             text,
             accent=accent,
             shaded=shaded,
             accent_state=accent_state,
-            font_name=style["font"],
-            font_size=style["size"],
-            color=style["color"],
-            bold=style.get("bold", False),
+            font_name=font,
+            size_pt=size,
+            color=color,
+            bold=bold,
             allow_accent=allow_accent,
         )
 
 
-def _label_style(*, color: RGBColor | None = None) -> dict:
-    return {"font": BODY_FONT, "size": Pt(12), "color": color or NAVY, "bold": True}
-
-
-def _body_style(*, color: RGBColor | None = None) -> dict:
-    return {"font": BODY_FONT, "size": Pt(13), "color": color or BODY, "bold": False}
+def _image_subject(item: dict) -> str:
+    """Title plus the judgment and the first fact, so the photo matches the item."""
+    parts: list[str] = []
+    for text in (item.get("action_title"), item.get("bluf")):
+        cleaned = " ".join(str(text or "").split())
+        if cleaned and cleaned not in parts:
+            parts.append(cleaned)
+    facts = item.get("key_facts") or []
+    if facts:
+        fact = " ".join(str(facts[0]).split())
+        if fact and fact not in parts:
+            parts.append(fact)
+    return ". ".join(parts)[:480]
 
 
 def _attach_images(deck: dict) -> None:
@@ -531,170 +637,150 @@ def _attach_images(deck: dict) -> None:
     if "unavailable" in lowered or "did not answer" in lowered:
         return
     for item in deck["items"]:
-        png = forge_image(item.get("action_title") or "")
+        png = forge_image(_image_subject(item))
         item["image_bytes"] = png
 
 
-def render_pptx(deck: dict, date_iso: str, path: Path) -> Path:
-    prs = Presentation()
-    prs.slide_width = SLIDE_W
-    prs.slide_height = SLIDE_H
-    prs.core_properties.title = f"Cleaned brief {date_iso}"
-    margin = Inches(0.55)
-    rail_w = Inches(0.12)
+def _bullet_lines(
+    label: str,
+    rows: list[str],
+    *,
+    allow_accent: bool,
+) -> list[tuple[str, str, float, RGBColor, bool, bool]]:
+    lines = [(label, BODY_FONT, 11, ACCENT_RGB, True, False)]
+    lines.extend((f"•  {row}", BODY_FONT, 12, BODY, False, allow_accent) for row in rows if row)
+    return lines
 
-    cover = _white_slide(prs)
-    _rect(cover, Inches(0), Inches(0), SLIDE_W, Inches(2.4), fill=NAVY)
-    _rect(cover, Inches(0), Inches(0), rail_w, SLIDE_H, fill=ACCENT_RGB)
-    cover_frame = _box(cover, margin, Inches(0.45), SLIDE_W - margin * 2, Inches(1.7))
-    cover_lines = [
-        (date_iso, {"font": BODY_FONT, "size": Pt(14), "color": WHITE, "bold": False}, False),
-        (
-            deck["governing_thought"],
-            {"font": TITLE_FONT, "size": Pt(28), "color": WHITE, "bold": True},
-            False,
-        ),
-    ]
-    _fill_frame(cover_frame, cover_lines, accent="", shaded=[], accent_state={"used": False})
-    list_frame = _box(cover, margin, Inches(2.7), SLIDE_W - margin * 2, Inches(4.4))
-    headlines = [
-        (item["action_title"], {"font": BODY_FONT, "size": Pt(16), "color": NAVY, "bold": False}, False)
-        for item in deck["items"]
-    ]
-    _fill_frame(list_frame, headlines, accent="", shaded=[], accent_state={"used": False})
 
-    pages: list[dict] = []
-    for item in deck["items"]:
-        facts = list(item.get("key_facts") or [])
-        chunks = [facts[i : i + 4] for i in range(0, len(facts), 4)] or [[]]
-        for idx, chunk in enumerate(chunks):
-            page = dict(item)
-            page["key_facts"] = chunk
-            page["part"] = idx + 1
-            page["parts"] = len(chunks)
-            if idx > 0:
-                page["drivers"] = []
-                page["so_what"] = []
-                page["confidence"] = ""
-                page["watch"] = []
-                page["image_bytes"] = None
-            pages.append(page)
+def _render_item(doc: Document, item: dict) -> None:
+    accent = item.get("accent_phrase") or ""
+    shaded = list(item.get("shaded_phrases") or [])
+    accent_state = {"used": False}
+    _banner(
+        doc,
+        [
+            (item.get("action_title") or "", TITLE_FONT, 18, WHITE, True),
+            (item.get("bluf") or "", BODY_FONT, 12, WHITE, False),
+        ],
+    )
+    image_bytes = item.get("image_bytes")
+    widths = [4.55, 2.45] if image_bytes else [PAGE_INNER]
+    body = doc.add_table(rows=1, cols=len(widths))
+    _prepare_table(body, widths)
+    text_cell = body.rows[0].cells[0]
+    _shade_cell(text_cell, "FFFFFF")
+    _cell_margins(text_cell, top=90, bottom=40, left=160, right=120)
+    _valign(text_cell, "top")
+    lines: list[tuple[str, str, float, RGBColor, bool, bool]] = []
+    if item.get("key_facts"):
+        lines.extend(_bullet_lines("KEY FACTS", item["key_facts"], allow_accent=True))
+    if item.get("drivers"):
+        lines.extend(_bullet_lines("DRIVERS AND CONSTRAINTS", item["drivers"], allow_accent=False))
+    if not lines:
+        lines.append((item.get("bluf") or "", BODY_FONT, 12, BODY, False, False))
+    _add_marked_lines(text_cell, lines, accent=accent, shaded=shaded, accent_state=accent_state, label_rule=True)
+    if image_bytes:
+        photo = body.rows[0].cells[1]
+        _shade_cell(photo, PHOTO_WELL)
+        _cell_margins(photo, top=90, bottom=80, left=80, right=80)
+        _valign(photo, "center")
+        paragraph = photo.paragraphs[0]
+        paragraph.clear()
+        _space(paragraph, before=0, after=0)
+        try:
+            paragraph.add_run().add_picture(io.BytesIO(image_bytes), width=Inches(2.15))
+        except Exception:
+            photo.paragraphs[0].add_run("")
 
-    for item in pages:
-        slide = _white_slide(prs)
-        _rect(slide, Inches(0), Inches(0), rail_w, SLIDE_H, fill=ACCENT_RGB)
-        _rect(slide, Inches(0), Inches(0), SLIDE_W, Inches(1.85), fill=NAVY)
-        accent = item["accent_phrase"]
-        shaded = item["shaded_phrases"]
-        accent_state = {"used": False}
-        image_bytes = item.get("image_bytes")
-        text_right = SLIDE_W - margin
-        img_left = None
-        if image_bytes:
-            img_w = Inches(3.4)
-            img_left = SLIDE_W - margin - img_w
-            text_right = img_left - Inches(0.2)
-        text_width = text_right - margin
+    so = doc.add_table(rows=1, cols=1)
+    _prepare_table(so, [PAGE_INNER])
+    so_cell = so.rows[0].cells[0]
+    _shade_cell(so_cell, SO_WHAT_HEX)
+    _callout_border(so_cell)
+    _cell_margins(so_cell, top=80, bottom=80, left=160, right=140)
+    so_lines = [("SO WHAT", BODY_FONT, 11, NAVY, True, False)]
+    so_lines.extend(
+        (f"•  {row}", BODY_FONT, 12, BODY, False, True) for row in (item.get("so_what") or []) if row
+    )
+    _add_marked_lines(so_cell, so_lines, accent=accent, shaded=shaded, accent_state=accent_state)
 
-        title_size = Pt(18) if len(item["action_title"].split()) > 14 else Pt(22)
-        title_text = item["action_title"]
-        if item.get("parts", 1) > 1:
-            title_text = f"{title_text}  ({item['part']}/{item['parts']})"
-        title_frame = _box(slide, margin, Inches(0.18), text_width, Inches(1.05))
-        _fill_frame(
-            title_frame,
-            [(title_text, {"font": TITLE_FONT, "size": title_size, "color": WHITE, "bold": True}, False)],
-            accent=accent,
-            shaded=shaded,
-            accent_state=accent_state,
-        )
-        bluf_frame = _box(slide, margin, Inches(1.15), text_width, Inches(0.55))
-        _fill_frame(
-            bluf_frame,
-            [(item["bluf"], {"font": BODY_FONT, "size": Pt(14), "color": WHITE, "bold": False}, False)],
-            accent=accent,
-            shaded=shaded,
-            accent_state=accent_state,
-        )
+    foot = doc.add_paragraph()
+    _space(foot, before=4, after=0)
+    bits: list[tuple[str, RGBColor, bool]] = []
+    if item.get("confidence"):
+        bits.append((item["confidence"], MUTED, False))
+    if item.get("watch"):
+        bits.append(("Watch: " + "   ·   ".join(item["watch"]), NAVY, False))
+    if item.get("source"):
+        bits.append((f"Source: {item['source']}", MUTED, True))
+    for idx, (text, color, italic) in enumerate(bits):
+        if idx:
+            sep = foot.add_run("    ")
+            _set_run_font(sep, BODY_FONT, 10, MUTED)
+        run = foot.add_run(text)
+        _set_run_font(run, BODY_FONT, 10, color)
+        run.italic = italic
+    gap = doc.add_paragraph()
+    _space(gap, before=2, after=14)
 
-        if image_bytes and img_left is not None:
-            try:
-                slide.shapes.add_picture(
-                    io.BytesIO(image_bytes),
-                    img_left,
-                    Inches(2.05),
-                    width=Inches(3.4),
-                    height=Inches(3.4),
-                )
-            except Exception:
-                image_bytes = None
-                text_width = SLIDE_W - margin * 2
 
-        gap = Inches(0.2)
-        drivers_on = bool(item.get("drivers"))
-        col_w = (text_width - gap) / 2 if drivers_on else text_width
-        facts = _box(slide, margin, Inches(2.05), col_w, Inches(2.35))
-        fact_lines = [("Key facts", _label_style(), False)]
-        fact_lines.extend((f"• {line}", _body_style(), False) for line in item["key_facts"])
-        _fill_frame(facts, fact_lines, accent=accent, shaded=shaded, accent_state=accent_state)
-        if drivers_on:
-            drivers = _box(slide, margin + col_w + gap, Inches(2.05), col_w, Inches(2.35))
-            driver_lines = [("Drivers and constraints", _label_style(), False)]
-            driver_lines.extend((f"• {line}", _body_style(), False) for line in item["drivers"])
-            _fill_frame(drivers, driver_lines, accent=accent, shaded=shaded, accent_state=accent_state)
+def render_docx(deck: dict, date_iso: str, path: Path) -> Path:
+    doc = Document()
+    section = doc.sections[0]
+    section.page_width = Inches(8.5)
+    section.page_height = Inches(11)
+    section.left_margin = Inches(0.75)
+    section.right_margin = Inches(0.75)
+    section.top_margin = Inches(0.65)
+    section.bottom_margin = Inches(0.65)
+    normal = doc.styles["Normal"]
+    normal.font.name = BODY_FONT
+    normal.font.size = Pt(12)
+    normal.font.color.rgb = BODY
+    doc.core_properties.title = f"Cleaned brief {date_iso}"
 
-        box_top = Inches(4.55)
-        box_height = Inches(1.5)
-        so_width = text_width if image_bytes else SLIDE_W - margin * 2
-        shape = _rect(
-            slide,
-            margin,
-            box_top,
-            so_width,
-            box_height,
-            fill=SO_WHAT_FILL,
-            line=ACCENT_RGB,
-            line_pt=2.0,
-        )
-        so_frame = shape.text_frame
-        so_frame.clear()
-        so_frame.word_wrap = True
-        so_frame.auto_size = None
-        so_frame.margin_left = Inches(0.14)
-        so_frame.margin_right = Inches(0.12)
-        so_frame.margin_top = Inches(0.06)
-        so_frame.margin_bottom = Inches(0.04)
-        so_frame.vertical_anchor = MSO_ANCHOR.TOP
-        so_lines = [("So what", _label_style(color=NAVY), False)]
-        so_lines.extend((f"• {line}", _body_style(), True) for line in item["so_what"])
-        _fill_frame(so_frame, so_lines, accent=accent, shaded=shaded, accent_state=accent_state)
+    footer = section.footer.paragraphs[0]
+    footer.clear()
+    _space(footer, before=0, after=0)
+    mark = footer.add_run("CLEANED BRIEF")
+    _set_run_font(mark, BODY_FONT, 9, ACCENT_RGB, bold=True)
+    date_run = footer.add_run(f"    {date_iso}")
+    _set_run_font(date_run, BODY_FONT, 9, MUTED)
 
-        foot = _box(slide, margin, Inches(6.2), SLIDE_W - margin * 2, Inches(1.1))
-        foot_lines = []
-        if item["confidence"]:
-            foot_lines.append(
-                (item["confidence"], {"font": BODY_FONT, "size": Pt(12), "color": MUTED, "bold": False}, False)
-            )
-        if item["watch"]:
-            foot_lines.append(
-                (
-                    "Watch: " + "  ·  ".join(item["watch"]),
-                    {"font": BODY_FONT, "size": Pt(12), "color": NAVY, "bold": False},
-                    False,
-                )
-            )
-        if item["source"]:
-            foot_lines.append(
-                (
-                    f"Source: {item['source']}",
-                    {"font": BODY_FONT, "size": Pt(11), "color": MUTED, "bold": False},
-                    False,
-                )
-            )
-        _fill_frame(foot, foot_lines, accent=accent, shaded=shaded, accent_state=accent_state)
+    opening = doc.add_paragraph()
+    _space(opening, before=0, after=6)
+    kicker = opening.add_run("DAILY BRIEF")
+    _set_run_font(kicker, BODY_FONT, 11, ACCENT_RGB, bold=True)
+    _banner(
+        doc,
+        [
+            (date_iso, BODY_FONT, 12, ACCENT_RGB, True),
+            (deck.get("governing_thought") or "Daily brief", TITLE_FONT, 22, WHITE, True),
+        ],
+    )
+    index_gap = doc.add_paragraph()
+    _space(index_gap, before=8, after=2)
+    index_label = index_gap.add_run("IN THIS BRIEF")
+    _set_run_font(index_label, BODY_FONT, 11, ACCENT_RGB, bold=True)
+    _label_rule(index_gap)
+    for item in deck.get("items") or []:
+        row = doc.add_paragraph()
+        _space(row, before=1, after=1)
+        title_run = row.add_run(item.get("action_title") or "")
+        _set_run_font(title_run, TITLE_FONT, 12, NAVY, bold=True)
+        source = item.get("source") or ""
+        if source:
+            source_run = row.add_run(f"   {source}")
+            _set_run_font(source_run, BODY_FONT, 10, MUTED)
+            source_run.italic = True
+    closer = doc.add_paragraph()
+    _space(closer, before=4, after=16)
+
+    for item in deck.get("items") or []:
+        _render_item(doc, item)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    prs.save(str(path))
+    doc.save(str(path))
     return path
 
 
@@ -711,7 +797,7 @@ def run_cleaned_brief(
     if not corpus.strip():
         raise CleanedBriefError(f"Digest has no text to brief: {digest_path}")
     dest = output or cleaned_output_path(digest_path, day)
-    # The digest is the deck. A model rewrite was dropping whole videos and
+    # The digest is the brief. A model rewrite was dropping whole videos and
     # inventing items (Delhi garbage on the wrong channel). Optional enrich
     # stays off unless CLEANED_BRIEF_ENRICH=1.
     deck = deck_from_digest(parsed)
@@ -750,13 +836,13 @@ def run_cleaned_brief(
         _attach_images(deck)
         got = sum(1 for it in deck["items"] if it.get("image_bytes"))
         print(f"[cleaned-brief] forge images {got}/{len(deck['items'])}")
-    return render_pptx(deck, day, dest)
+    return render_docx(deck, day, dest)
 
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(description="Turn a digest .docx into cleaned-YYYY-MM-DD.pptx.")
+    parser = argparse.ArgumentParser(description="Turn a digest .docx into cleaned-YYYY-MM-DD.docx.")
     parser.add_argument("docx", type=Path, help="Path to digest_YYYYMMDD.docx")
     parser.add_argument("-o", "--output", type=Path, default=None)
     parser.add_argument("--date", default=None, metavar="YYYY-MM-DD")

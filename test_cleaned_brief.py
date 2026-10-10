@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
-from pptx import Presentation
 
 import cleaned_brief as cb
 
@@ -100,8 +99,21 @@ class PromptAndNormalizeTests(unittest.TestCase):
         self.assertEqual(deck["items"][0]["accent_phrase"], "+$6-10/bbl")
 
 
+def _docx_dump(path: Path) -> tuple[str, str]:
+    doc = Document(str(path))
+    chunks = [p.text for p in doc.paragraphs]
+    xml_parts = []
+    for table in doc.tables:
+        xml_parts.append(table._tbl.xml)
+        for row in table.rows:
+            for cell in row.cells:
+                chunks.append(cell.text)
+    footer = "\n".join(p.text for s in doc.sections for p in s.footer.paragraphs)
+    return "\n".join(chunks + [footer]), "\n".join(xml_parts)
+
+
 class RenderTests(unittest.TestCase):
-    def test_slides_use_navy_fills_accent_rail_and_shade(self) -> None:
+    def test_docx_uses_navy_fills_accent_rail_and_shade(self) -> None:
         deck = {
             "governing_thought": "Food prices constrain trade through the Red Sea.",
             "items": [
@@ -121,23 +133,20 @@ class RenderTests(unittest.TestCase):
             ],
         }
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cleaned-2026-10-09.pptx"
-            cb.render_pptx(deck, "2026-10-09", path)
-            prs = Presentation(str(path))
-            self.assertEqual(len(prs.slides), 2)
-            item = prs.slides[1]._element.xml
-            self.assertGreaterEqual(item.lower().count("00a3e0"), 1)
-            self.assertIn("051c2c", item.lower())
-            self.assertIn("ccecf7", item.lower())
-            self.assertIn("Georgia", item)
-            self.assertIn("Calibri", item)
-            self.assertIn(cb.SHADE, item)
-            text = "\n".join(
-                shape.text_frame.text for shape in prs.slides[1].shapes if shape.has_text_frame
-            )
-            self.assertIn("So what", text)
+            path = Path(tmp) / "cleaned-2026-10-09.docx"
+            cb.render_docx(deck, "2026-10-09", path)
+            text, xml = _docx_dump(path)
+            lowered = xml.lower()
+            self.assertGreaterEqual(lowered.count("00a3e0"), 1)
+            self.assertIn("051c2c", lowered)
+            self.assertIn("ccecf7", lowered)
+            self.assertIn("georgia", lowered)
+            self.assertIn("calibri", lowered)
+            self.assertIn(cb.SHADE.lower(), lowered)
+            self.assertIn("SO WHAT", text)
             self.assertIn("Source: CapitalCosm", text)
             self.assertIn("+$6-10/bbl", text)
+            self.assertIn("KEY FACTS", text)
             self.assertNotIn("McKinsey", text)
 
     def test_render_with_image_bytes_still_writes(self) -> None:
@@ -160,12 +169,12 @@ class RenderTests(unittest.TestCase):
             ],
         }
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cleaned-2026-10-09.pptx"
-            cb.render_pptx(deck, "2026-10-09", path)
+            path = Path(tmp) / "cleaned-2026-10-09.docx"
+            cb.render_docx(deck, "2026-10-09", path)
             self.assertTrue(path.is_file())
-            prs = Presentation(str(path))
-            pics = [s for s in prs.slides[1].shapes if s.shape_type is not None and s.shape_type == 13]
-            self.assertGreaterEqual(len(pics), 1)
+            doc = Document(str(path))
+            rels = [rel.reltype for rel in doc.part.rels.values()]
+            self.assertTrue(any("image" in rel for rel in rels))
 
     def test_digest_keeps_every_video_and_does_not_call_the_model(self) -> None:
         captured: dict = {}
@@ -198,11 +207,8 @@ class RenderTests(unittest.TestCase):
                 with patch.object(cb, "forge_image", return_value=None):
                     out = cb.run_cleaned_brief(digest, with_images=True)
             self.assertEqual(chat.call_count, 0)
-            self.assertEqual(out.name, "cleaned-2026-10-09.pptx")
-            prs = Presentation(str(out))
-            text = "\n".join(
-                shape.text_frame.text for slide in prs.slides for shape in slide.shapes if shape.has_text_frame
-            )
+            self.assertEqual(out.name, "cleaned-2026-10-09.docx")
+            text, _xml = _docx_dump(out)
             self.assertIn("Alasdair Macleod", text)
             self.assertIn("bond yields and food prices", text)
 
@@ -230,20 +236,56 @@ class RenderTests(unittest.TestCase):
                 with patch.object(cb, "forge_image", return_value=None):
                     out = cb.run_cleaned_brief(digest)
             self.assertTrue(out.is_file())
-            prs = Presentation(str(out))
-            self.assertGreaterEqual(len(prs.slides), 2)
-            text = "\n".join(
-                shape.text_frame.text for shape in prs.slides[1].shapes if shape.has_text_frame
-            )
+            self.assertEqual(out.suffix, ".docx")
+            text, _xml = _docx_dump(out)
             self.assertIn("CapitalCosm", text)
 
 
 class ForgeClientTests(unittest.TestCase):
+    def test_image_subject_uses_title_bluf_and_first_fact(self) -> None:
+        subject = cb._image_subject(
+            {
+                "action_title": "Medicare payments start",
+                "bluf": "Seniors can claim the new payment.",
+                "key_facts": ["The payment is $90."],
+            }
+        )
+        self.assertIn("Medicare payments start", subject)
+        self.assertIn("Seniors can claim", subject)
+        self.assertIn("$90", subject)
+
     def test_forge_image_returns_none_when_unreachable(self) -> None:
         import forge_client as fc
 
         with patch.object(fc, "forge_probe", return_value="down"):
             self.assertIsNone(fc.forge_image("Food prices constrain trade."))
+
+    def test_txt2img_sends_stock_prompt_and_anatomy_negative(self) -> None:
+        import forge_client as fc
+
+        captured: dict = {}
+
+        class Resp:
+            ok = True
+            status_code = 200
+
+            def json(self):
+                return {"images": [base64.b64encode(b"\x89PNG").decode()]}
+
+        def post(url, json, timeout):
+            captured["json"] = json
+            return Resp()
+
+        with patch.object(fc, "forge_probe", return_value="ok"):
+            with patch.object(fc.requests, "post", side_effect=post):
+                png = fc.forge_image("Medicare clinic paperwork on a desk")
+        self.assertTrue(png)
+        self.assertIn("stock photo of Medicare clinic paperwork", captured["json"]["prompt"])
+        self.assertIn("professional stock photograph", captured["json"]["prompt"])
+        neg = captured["json"]["negative_prompt"]
+        self.assertTrue(neg.startswith("(deformed iris, deformed pupils"))
+        self.assertTrue(neg.endswith("long neck"))
+        self.assertNotIn("[", neg)
 
     def test_ensure_forge_running_warns_when_bat_missing(self) -> None:
         import forge_client as fc
