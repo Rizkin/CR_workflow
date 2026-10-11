@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
@@ -589,13 +589,15 @@ def _clear_body(doc: Document) -> None:
         body.remove(child)
 
 
-def _callout_border(cell) -> None:
+def _callout_border(cell, *, top: bool = True, bottom: bool = True) -> None:
+    """Accent frame. A callout split into one row per line draws top/bottom only at its ends."""
     tc_pr = cell._tc.get_or_add_tcPr()
     borders = OxmlElement("w:tcBorders")
+    none = ("nil", "0", "auto")
     for edge, spec in (
-        ("top", ("single", "12", ACCENT)),
+        ("top", ("single", "12", ACCENT) if top else none),
         ("left", ("single", "28", ACCENT)),
-        ("bottom", ("single", "12", ACCENT)),
+        ("bottom", ("single", "12", ACCENT) if bottom else none),
         ("right", ("single", "8", ACCENT)),
     ):
         el = OxmlElement(f"w:{edge}")
@@ -823,11 +825,17 @@ def _shade_paragraph(paragraph, fill: str) -> None:
 
 
 def _page_break(doc: Document) -> None:
-    """One story per page, so a banner never sits alone at the foot of a page."""
+    """One story per page, so a banner never sits alone at the foot of a page.
+
+    A 1 pt paragraph with page-break-before, not a break run: when the previous
+    story fills its page exactly, a break run spills onto a blank page.
+    """
     gap = doc.add_paragraph()
     _space(gap, before=0, after=0)
+    gap.paragraph_format.line_spacing = Pt(1)
+    gap.paragraph_format.page_break_before = True
     _shade_paragraph(gap, INK)
-    gap.add_run().add_break(WD_BREAK.PAGE)
+    _set_run_font(gap.add_run(" "), BODY_FONT, 1, BODY)
 
 
 def _photo_band(doc: Document, image_bytes: bytes) -> None:
@@ -847,6 +855,52 @@ def _photo_band(doc: Document, image_bytes: bytes) -> None:
         print(f"[cleaned-brief] could not embed picture ({type(exc).__name__})")
 
 
+def _card(
+    doc: Document,
+    lines: list[tuple[str, str, float, RGBColor, bool, bool]],
+    *,
+    fill: str,
+    accent: str,
+    shaded: list[str],
+    accent_state: dict,
+    label_rule: bool = False,
+    callout: bool = False,
+    left: int = 140,
+    keep_last: bool = False,
+) -> None:
+    """Shaded card with one table row per line.
+
+    Word will not break a single tall row across pages when it holds keep-with-next
+    labels, so a one-row card jumps to the next page and leaves the banner alone.
+    One row per line lets the card flow; labels still keep with their first bullet.
+    """
+    lines = [line for line in lines if line[0]]
+    if not lines:
+        return
+    table = doc.add_table(rows=len(lines), cols=1)
+    _prepare_table(table, [PAGE_INNER])
+    last = len(lines) - 1
+    for idx, line in enumerate(lines):
+        row = table.rows[idx]
+        cell = row.cells[0]
+        if idx:
+            _cell_width(cell, PAGE_INNER)
+        _shade_cell(cell, fill)
+        _cell_margins(cell, top=120 if idx == 0 else 20, bottom=110 if idx == last else 20, left=left, right=140)
+        _valign(cell, "top")
+        _cant_split_row(row)
+        if callout:
+            _callout_border(cell, top=idx == 0, bottom=idx == last)
+        _add_marked_lines(
+            cell, [line], accent=accent, shaded=shaded, accent_state=accent_state,
+            label_rule=label_rule, bullet_hex=FLASH,
+        )
+        if keep_last and idx == last:
+            # Keep the final line with the Source/Watch row, so that row is never alone on a page.
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.keep_with_next = True
+
+
 def _render_item(doc: Document, item: dict, number: int = 1, color: str = ACCENT) -> None:
     accent = item.get("accent_phrase") or ""
     shaded = list(item.get("shaded_phrases") or [])
@@ -856,12 +910,6 @@ def _render_item(doc: Document, item: dict, number: int = 1, color: str = ACCENT
     if image_bytes:
         _photo_band(doc, image_bytes)
 
-    body = doc.add_table(rows=1, cols=1)
-    _prepare_table(body, [PAGE_INNER])
-    text_cell = body.rows[0].cells[0]
-    _shade_cell(text_cell, CARD)
-    _cell_margins(text_cell, top=120, bottom=80, left=140, right=140)
-    _valign(text_cell, "top")
     lines: list[tuple[str, str, float, RGBColor, bool, bool]] = []
     if item.get("key_facts"):
         lines.extend(_bullet_lines("KEY FACTS", item["key_facts"], allow_accent=True))
@@ -869,22 +917,18 @@ def _render_item(doc: Document, item: dict, number: int = 1, color: str = ACCENT
         lines.extend(_bullet_lines("DRIVERS AND CONSTRAINTS", item["drivers"], allow_accent=False))
     if not lines:
         lines.append((item.get("bluf") or "", BODY_FONT, 16, BODY, False, False))
-    _add_marked_lines(
-        text_cell, lines, accent=accent, shaded=shaded, accent_state=accent_state, label_rule=True, bullet_hex=FLASH
+    _card(
+        doc, lines, fill=CARD, accent=accent, shaded=shaded, accent_state=accent_state,
+        label_rule=True, left=140,
     )
 
-    so = doc.add_table(rows=1, cols=1)
-    _prepare_table(so, [PAGE_INNER])
-    so_cell = so.rows[0].cells[0]
-    _shade_cell(so_cell, SO_WHAT_HEX)
-    _callout_border(so_cell)
-    _cell_margins(so_cell, top=120, bottom=120, left=160, right=140)
     so_lines = [("⚡ SO WHAT", BODY_FONT, 14, FLASH_RGB, True, False)]
     so_lines.extend(
         (f"•  {row}", BODY_FONT, 16, BODY, False, True) for row in (item.get("so_what") or []) if row
     )
-    _add_marked_lines(
-        so_cell, so_lines, accent=accent, shaded=shaded, accent_state=accent_state, bullet_hex=FLASH
+    _card(
+        doc, so_lines, fill=SO_WHAT_HEX, accent=accent, shaded=shaded, accent_state=accent_state,
+        callout=True, left=160, keep_last=True,
     )
 
     bits: list[tuple[str, RGBColor, bool]] = []

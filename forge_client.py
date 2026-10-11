@@ -365,8 +365,6 @@ def ensure_forge_running(*, unload: bool = True) -> str:
     Never raises. Missing bat / port never opens → warning string; job continues.
     """
     state = forge_probe()
-    if state == "api-disabled":
-        return _API_OFF
     if state == "ok":
         if not unload:
             return f"Forge up at {FORGE_URL}"
@@ -374,15 +372,17 @@ def ensure_forge_running(*, unload: bool = True) -> str:
             return f"Forge up at {FORGE_URL}; checkpoint unloaded"
         return f"Forge up at {FORGE_URL}; unload-checkpoint failed (continuing)"
 
-    err = _start_forge_process()
-    if err:
-        return f"Forge unavailable ({err}); the brief will ship without images"
+    # Forge serves the Gradio UI before it mounts /sdapi (webui.py launches the
+    # demo, then calls create_api), so a 404 during startup is not "API off".
+    # A UI that is already up means a Forge is starting: wait, do not start another.
+    if state != "api-disabled":
+        err = _start_forge_process()
+        if err:
+            return f"Forge unavailable ({err}); the brief will ship without images"
 
     deadline = time.monotonic() + max(15, FORGE_WAIT_SECONDS)
     while time.monotonic() < deadline:
         state = forge_probe()
-        if state == "api-disabled":
-            return _API_OFF
         if state == "ok":
             if not unload:
                 return f"Forge started at {FORGE_URL}"
@@ -390,6 +390,8 @@ def ensure_forge_running(*, unload: bool = True) -> str:
                 return f"Forge started at {FORGE_URL}; checkpoint unloaded"
             return f"Forge started at {FORGE_URL}; unload-checkpoint failed (continuing)"
         time.sleep(3)
+    if state == "api-disabled":
+        return _API_OFF
     return (
         f"Forge did not answer at {FORGE_URL} within {FORGE_WAIT_SECONDS}s; "
         "the brief will ship without images"

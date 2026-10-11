@@ -116,6 +116,32 @@ def _docx_dump(path: Path) -> tuple[str, str]:
 
 
 class RenderTests(unittest.TestCase):
+    def test_cards_flow_one_row_per_line_and_stories_break_cleanly(self) -> None:
+        # Word will not split one tall row with keep-with-next labels; that left banners
+        # alone on a page. Each card line is its own row, and stories use page-break-before.
+        item = {
+            "action_title": "Title",
+            "bluf": "Bluf.",
+            "key_facts": ["One.", "Two.", "Three."],
+            "drivers": [],
+            "so_what": ["Why it matters.", "Second point."],
+            "source": "Src",
+            "image_bytes": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cleaned.docx"
+            cb.render_docx({"governing_thought": "T", "items": [item, dict(item)]}, "2026-10-10", path)
+            doc = Document(str(path))
+        facts = [t for t in doc.tables if "KEY FACTS" in t.cell(0, 0).text]
+        self.assertEqual(len(facts), 2)
+        self.assertEqual(len(facts[0].rows), 4)  # label + 3 bullets
+        so = [t for t in doc.tables if "SO WHAT" in t.cell(0, 0).text]
+        self.assertEqual(len(so[0].rows), 3)
+        self.assertTrue(so[0].rows[-1].cells[0].paragraphs[0].paragraph_format.keep_with_next)
+        breaks = [p for p in doc.paragraphs if p.paragraph_format.page_break_before]
+        self.assertEqual(len(breaks), 2)
+        self.assertNotIn('w:type="page"', doc.element.xml)
+
     def test_docx_uses_navy_fills_accent_rail_and_shade(self) -> None:
         deck = {
             "governing_thought": "Food prices constrain trade through the Red Sea.",
@@ -502,12 +528,31 @@ class ForgeClientTests(unittest.TestCase):
     def test_api_disabled_does_not_start_a_second_forge(self) -> None:
         import forge_client as fc
 
+        clock = {"t": 0.0}
+
+        def tick(seconds: float) -> None:
+            clock["t"] += seconds
+
         with patch.object(fc, "forge_probe", return_value="api-disabled"):
             with patch.object(fc, "_start_forge_process") as start:
-                status = fc.ensure_forge_running(unload=False)
+                with patch.object(fc.time, "monotonic", side_effect=lambda: clock["t"]):
+                    with patch.object(fc.time, "sleep", side_effect=tick):
+                        status = fc.ensure_forge_running(unload=False)
         start.assert_not_called()
         self.assertIn("--api", status)
         self.assertIn("unavailable", status.lower())
+
+    def test_api_404_while_forge_boots_is_not_api_off(self) -> None:
+        # Forge serves the UI before it mounts /sdapi, so 404 is normal for a few seconds.
+        import forge_client as fc
+
+        states = iter(["down", "api-disabled", "api-disabled", "ok"])
+        with patch.object(fc, "forge_probe", side_effect=lambda *a, **k: next(states)):
+            with patch.object(fc, "_start_forge_process", return_value=None) as start:
+                with patch.object(fc.time, "sleep"):
+                    status = fc.ensure_forge_running(unload=False)
+        start.assert_called_once()
+        self.assertIn("Forge started", status)
 
     def test_image_step_leaves_checkpoint_loaded(self) -> None:
         import forge_client as fc
