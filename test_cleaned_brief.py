@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -247,7 +248,8 @@ class RenderTests(unittest.TestCase):
             with patch.object(cb, "openrouter_chat", chat):
                 with patch.object(cb, "ensure_forge_running", return_value="Forge up"):
                     with patch.object(cb, "forge_image", return_value=None):
-                        out = cb.run_cleaned_brief(digest, with_images=True)
+                        with patch.object(cb, "docx_to_pdf", return_value=None):
+                            out = cb.run_cleaned_brief(digest, with_images=True)
             self.assertEqual(chat.call_count, 0)
             self.assertEqual(out.name, "cleaned-2026-10-09.docx")
             text, _xml = _docx_dump(out)
@@ -277,7 +279,8 @@ class RenderTests(unittest.TestCase):
             with patch.object(cb, "openrouter_chat", side_effect=cb.LlmError("down")):
                 with patch.object(cb, "ensure_forge_running", return_value="Forge up"):
                     with patch.object(cb, "forge_image", return_value=None):
-                        out = cb.run_cleaned_brief(digest)
+                        with patch.object(cb, "docx_to_pdf", return_value=None):
+                            out = cb.run_cleaned_brief(digest)
             self.assertTrue(out.is_file())
             self.assertEqual(out.suffix, ".docx")
             text, _xml = _docx_dump(out)
@@ -566,6 +569,88 @@ class AttachImagesTests(unittest.TestCase):
                 cb._attach_images(deck)
         img.assert_not_called()
         self.assertIsNone(deck["items"][0].get("image_bytes"))
+
+
+class PdfTests(unittest.TestCase):
+    def test_pdf_sits_beside_the_docx(self) -> None:
+        docx, pdf = cb._render_targets(None, Path("summaries/digest_20261009.docx"), "2026-10-09")
+        self.assertEqual(docx.name, "cleaned-2026-10-09.docx")
+        self.assertEqual(pdf.name, "cleaned-2026-10-09.pdf")
+        docx, pdf = cb._render_targets(Path("summaries/brief.pdf"), Path("x.docx"), "2026-10-09")
+        self.assertEqual(docx.name, "brief.docx")
+        self.assertEqual(pdf.name, "brief.pdf")
+
+    def test_windows_word_writes_the_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cleaned-2026-10-09.docx"
+            src.write_bytes(b"PK")
+            pdf = Path(tmp) / "cleaned-2026-10-09.pdf"
+
+            def fake_run(cmd, **kwargs):
+                self.assertEqual(cmd[0], "powershell")
+                script = Path(cmd[-1]).read_text(encoding="utf-8")
+                self.assertIn("ExportAsFixedFormat", script)
+                self.assertIn("$started", script)
+                Path(kwargs["env"]["CLEANED_PDF"]).write_bytes(b"%PDF-1.4\n")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(cb.sys, "platform", "win32"):
+                with patch.object(cb.subprocess, "run", side_effect=fake_run):
+                    with patch.object(cb, "_soffice_to_pdf") as soffice:
+                        made = cb.docx_to_pdf(src, pdf)
+            soffice.assert_not_called()
+            self.assertEqual(made, pdf.resolve())
+            self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))
+
+    def test_soffice_copies_pdf_when_word_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cleaned-2026-10-09.docx"
+            src.write_bytes(b"PK")
+            pdf = Path(tmp) / "custom.pdf"
+
+            def fake_run(cmd, **kwargs):
+                outdir = Path(cmd[cmd.index("--outdir") + 1])
+                (outdir / "cleaned-2026-10-09.pdf").write_bytes(b"%PDF-1.4\n")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(cb.sys, "platform", "linux"):
+                with patch.object(cb, "_find_soffice", return_value="/usr/bin/soffice"):
+                    with patch.object(cb.subprocess, "run", side_effect=fake_run):
+                        made = cb.docx_to_pdf(src, pdf)
+            self.assertEqual(made, pdf.resolve())
+            self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))
+
+    def test_missing_converter_keeps_the_docx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cleaned-2026-10-09.docx"
+            src.write_bytes(b"PK")
+            with patch.object(cb.sys, "platform", "linux"):
+                with patch.object(cb, "_find_soffice", return_value=None):
+                    self.assertIsNone(cb.docx_to_pdf(src, Path(tmp) / "cleaned-2026-10-09.pdf"))
+
+    def test_run_returns_the_pdf_and_keeps_the_docx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = Path(tmp) / "digest_20261009.docx"
+            _digest(digest)
+            pdf = Path(tmp) / "cleaned-2026-10-09.pdf"
+
+            def convert(docx_path, pdf_path=None):
+                target = Path(pdf_path or docx_path.with_suffix(".pdf"))
+                target.write_bytes(b"%PDF-1.4\n")
+                return target
+
+            with patch.object(cb, "ensure_forge_running", return_value="Forge up"):
+                with patch.object(cb, "forge_image", return_value=None):
+                    with patch.object(cb, "docx_to_pdf", side_effect=convert):
+                        out = cb.run_cleaned_brief(digest, with_images=True)
+            self.assertEqual(out, pdf)
+            self.assertTrue((Path(tmp) / "cleaned-2026-10-09.docx").is_file())
+            self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))
+
+    def test_telegram_mime_for_pdf(self) -> None:
+        import yt_summarize as yts
+
+        self.assertEqual(yts._document_mime(Path("cleaned-2026-10-09.pdf")), "application/pdf")
 
 
 if __name__ == "__main__":

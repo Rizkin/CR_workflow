@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Digest .docx → cleaned-YYYY-MM-DD.docx.
+"""Digest .docx → cleaned-YYYY-MM-DD.pdf.
 
 The writing rules live in prompts/daily_brief.txt. This module asks
 OpenRouter (Qwen3.5 Flash by default) for JSON, drops proper names that are
@@ -15,6 +15,10 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 from docx import Document
@@ -82,7 +86,12 @@ class CleanedBriefError(BriefError):
 
 
 def cleaned_output_path(digest_path: Path, date_iso: str) -> Path:
+    """Word file written before the PDF conversion. The PDF sits beside it."""
     return digest_path.parent / f"cleaned-{date_iso}.docx"
+
+
+def cleaned_pdf_path(docx_path: Path) -> Path:
+    return docx_path.with_suffix(".pdf")
 
 
 def load_prompt() -> str:
@@ -1030,6 +1039,151 @@ def render_docx(deck: dict, date_iso: str, path: Path) -> Path:
     return path
 
 
+# Word ExportAsFixedFormat format code for PDF. Quit only a Word instance this script started.
+_WORD_PDF_PS1 = r"""
+$ErrorActionPreference = "Stop"
+$word = $null
+$doc = $null
+$started = $false
+try {
+  try {
+    $word = [System.Runtime.InteropServices.Marshal]::GetActiveObject("Word.Application")
+  } catch {
+    $word = New-Object -ComObject Word.Application
+    $started = $true
+  }
+  if ($started) {
+    $word.Visible = $false
+    $word.DisplayAlerts = 0
+  }
+  foreach ($name in @("PrintBackgrounds", "PrintBackground")) {
+    try { $word.Options.$name = $true } catch {}
+  }
+  if (Test-Path -LiteralPath $env:CLEANED_PDF) {
+    Remove-Item -LiteralPath $env:CLEANED_PDF -Force
+  }
+  $doc = $word.Documents.Open($env:CLEANED_DOCX, $false, $true, $false)
+  $doc.ExportAsFixedFormat($env:CLEANED_PDF, 17)
+  $doc.Close($false)
+  $doc = $null
+} finally {
+  if ($null -ne $doc) { try { $doc.Close($false) } catch {} }
+  if ($started -and $null -ne $word) { try { $word.Quit() } catch {} }
+}
+if (-not (Test-Path -LiteralPath $env:CLEANED_PDF)) { exit 1 }
+"""
+
+
+def _find_soffice() -> str | None:
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _word_to_pdf(docx_path: Path, pdf_path: Path) -> bool:
+    """Microsoft Word on Windows. Leaves an already-open Word session running."""
+    if sys.platform != "win32":
+        return False
+    fd, name = tempfile.mkstemp(suffix=".ps1")
+    os.close(fd)
+    script = Path(name)
+    try:
+        script.write_text(_WORD_PDF_PS1, encoding="utf-8")
+        env = os.environ.copy()
+        env["CLEANED_DOCX"] = str(docx_path)
+        env["CLEANED_PDF"] = str(pdf_path)
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[cleaned-brief] Word PDF failed ({type(exc).__name__}). Close Word if the docx is open.")
+        return False
+    finally:
+        script.unlink(missing_ok=True)
+    if proc.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+        print(f"[cleaned-brief] Word PDF failed: {detail[:300] or 'no pdf written'}. Close Word if the docx is open.")
+        return False
+    return True
+
+
+def _soffice_to_pdf(docx_path: Path, pdf_path: Path) -> bool:
+    soffice = _find_soffice()
+    if not soffice:
+        return False
+    with tempfile.TemporaryDirectory(prefix="cleaned-pdf-") as tmp:
+        profile = Path(tmp) / "profile"
+        outdir = Path(tmp) / "out"
+        outdir.mkdir()
+        cmd = [
+            soffice,
+            f"-env:UserInstallation={profile.as_uri()}",
+            "--headless",
+            "--norestore",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(outdir),
+            str(docx_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"[cleaned-brief] LibreOffice PDF failed ({type(exc).__name__})")
+            return False
+        made = outdir / f"{docx_path.stem}.pdf"
+        if proc.returncode != 0 or not made.is_file() or made.stat().st_size == 0:
+            detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+            print(f"[cleaned-brief] LibreOffice PDF failed: {detail[:300] or 'no pdf written'}")
+            return False
+        pdf_path.write_bytes(made.read_bytes())
+    return pdf_path.is_file() and pdf_path.stat().st_size > 0
+
+
+def docx_to_pdf(docx_path: Path, pdf_path: Path | None = None) -> Path | None:
+    """PDF next to the docx. None when neither Word nor LibreOffice can convert."""
+    docx_path = Path(docx_path).resolve()
+    pdf_path = Path(pdf_path or cleaned_pdf_path(docx_path)).resolve()
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    if _word_to_pdf(docx_path, pdf_path) or _soffice_to_pdf(docx_path, pdf_path):
+        print(f"[cleaned-brief] pdf {pdf_path}")
+        return pdf_path
+    print(
+        "[cleaned-brief] PDF conversion unavailable "
+        "(needs Microsoft Word on Windows, or LibreOffice). The docx is unchanged."
+    )
+    return None
+
+
+def _render_targets(output: Path | None, digest_path: Path, day: str) -> tuple[Path, Path]:
+    """(docx path, pdf path). A `-o file.pdf` still renders the docx beside it."""
+    if output is None:
+        docx_path = cleaned_output_path(digest_path, day)
+        return docx_path, cleaned_pdf_path(docx_path)
+    if output.suffix.lower() == ".pdf":
+        return output.with_suffix(".docx"), output
+    return output, cleaned_pdf_path(output)
+
+
 def run_cleaned_brief(
     digest_path: Path,
     *,
@@ -1042,7 +1196,7 @@ def run_cleaned_brief(
     corpus = _digest_corpus(parsed)
     if not corpus.strip():
         raise CleanedBriefError(f"Digest has no text to brief: {digest_path}")
-    dest = output or cleaned_output_path(digest_path, day)
+    dest, pdf_target = _render_targets(output, digest_path, day)
     # The digest is the brief. A model rewrite was dropping whole videos and
     # inventing items (Delhi garbage on the wrong channel). Optional enrich
     # stays off unless CLEANED_BRIEF_ENRICH=1.
@@ -1082,15 +1236,22 @@ def run_cleaned_brief(
         _attach_images(deck)
         got = sum(1 for it in deck["items"] if it.get("image_bytes"))
         print(f"[cleaned-brief] forge images {got}/{len(deck['items'])}")
-    return render_docx(deck, day, dest)
+    docx_path = render_docx(deck, day, dest)
+    return docx_to_pdf(docx_path, pdf_target) or docx_path
 
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(description="Turn a digest .docx into cleaned-YYYY-MM-DD.docx.")
+    parser = argparse.ArgumentParser(description="Turn a digest .docx into cleaned-YYYY-MM-DD.pdf.")
     parser.add_argument("docx", type=Path, help="Path to digest_YYYYMMDD.docx")
-    parser.add_argument("-o", "--output", type=Path, default=None)
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="PDF path, or a .docx path whose PDF is written beside it",
+    )
     parser.add_argument("--date", default=None, metavar="YYYY-MM-DD")
     parser.add_argument("--telegram", action="store_true")
     parser.add_argument("--no-images", action="store_true", help="Skip local Forge images")

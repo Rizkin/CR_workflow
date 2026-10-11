@@ -24,7 +24,7 @@ copy env.example .env   # once; then fill key values in .env (never commit it)
 | `.\.venv\Scripts\python.exe tweet_pull.py --date 2026-08-25` | X desk only: last_tweets → `summaries/X desk/20260825_tweets.md` |
 | `.\.venv\Scripts\python.exe test_tweet_pull.py` | Tweet list/window/classify/cap/digest unit tests (mocked HTTP) |
 | `.\.venv\Scripts\python.exe yt_summarize.py --digest --date 2026-08-25` | Rebuild digest from on-disk summaries |
-| `.\.venv\Scripts\python.exe cleaned_brief.py summaries\digest_20260825.docx` | Cleaned `.docx` only (no YouTube). Starts Forge if port 7860 is closed. OpenRouter only if `CLEANED_BRIEF_ENRICH=1` |
+| `.\.venv\Scripts\python.exe cleaned_brief.py summaries\digest_20260825.docx` | Cleaned `.pdf` (docx kept beside it; no YouTube). Word converts it. Starts Forge if port 7860 is closed. OpenRouter only if `CLEANED_BRIEF_ENRICH=1` |
 | `.\.venv\Scripts\python.exe analyst_brief.py summaries\digest_20260825.docx` | Older Word brief (not used by the 7:00 a.m. job) |
 | `.\.venv\Scripts\python.exe test_token_usage.py` | IST window + CSV unit tests |
 | `.\.venv\Scripts\python.exe test_captions.py` | Caption 429 vs missing-track classification; Whisper provider order |
@@ -149,7 +149,7 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 **Optional OpenRouter fallback**
 
-- `OPENROUTER_API_KEY` — required before the morning job starts. The cleaned brief (`cleaned-YYYY-MM-DD.docx`) calls OpenRouter only when `CLEANED_BRIEF_ENRICH=1`. Also the fallback if Ollama is down or `LLM_BACKEND=openrouter`.
+- `OPENROUTER_API_KEY` — required before the morning job starts. The cleaned brief (`cleaned-YYYY-MM-DD.pdf`) calls OpenRouter only when `CLEANED_BRIEF_ENRICH=1`. Also the fallback if Ollama is down or `LLM_BACKEND=openrouter`.
 - `OPENROUTER_MODEL` (optional; default `anthropic/claude-haiku-5.5`)
 - `CLEANED_BRIEF_MODEL` (optional; default `qwen/qwen3.5-flash-02-23`) — optional enrich on the cleaned `.docx` only ($0.065 / $0.26 per 1M)
 

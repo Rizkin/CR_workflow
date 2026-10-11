@@ -186,7 +186,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
       3 summarize (Ollama)
       3b X desk tweets (twitterapi.io + Ollama)
       3c digest (Ollama; skipped when newly_summarized < 1)
-      4 unload Ollama → cleaned brief (digest text + local Forge stock photos → docx)
+      4 unload Ollama → cleaned brief (digest text + local Forge stock photos → pdf)
       5 Telegram + token CSV (CPU; CSV flushed in main)
     """
     reset_usage()
@@ -210,7 +210,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         f"listing window {win_start.strftime('%Y-%m-%d %H:%M')} <= t < "
         f"{win_end.strftime('%Y-%m-%d %H:%M')} IST ({DEFAULT_LOOKBACK_DAYS} day(s)) | "
         f"outputs digest_{content_day.strftime('%Y%m%d')}.md/.docx, "
-        f"cleaned-{content_day.isoformat()}.docx | model={ns.model}"
+        f"cleaned-{content_day.isoformat()}.pdf | model={ns.model}"
     )
     log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
     rc, newly = yts.run_channels_file(ns, auto_digest=False)
@@ -439,7 +439,8 @@ def print_dry_run(content_day: date, morning_ymd: str) -> None:
     log(f"X desk brief: {SAVE_DIR / tweet_pull.X_DESK_NAME / f'{ymd}_brief.md'}")
     log(f"X desk review: {SAVE_DIR / tweet_pull.X_DESK_NAME / f'{ymd}_review.md'}")
     log(f"Digest: {SAVE_DIR / f'digest_{ymd}.md'} + .docx")
-    log(f"Cleaned brief: {cleaned_output_path(SAVE_DIR / f'digest_{ymd}.docx', content_day.isoformat())}")
+    brief_docx = cleaned_output_path(SAVE_DIR / f"digest_{ymd}.docx", content_day.isoformat())
+    log(f"Cleaned brief: {brief_docx.with_suffix('.pdf')} (docx kept beside it)")
     log(f"Token CSV: {DEFAULT_CSV_PATH} row date={content_day.isoformat()}")
     log(f"Log file: {LOG_DIR / f'daily_{morning_ymd}.log'}")
     log(f"Task name: {TASK_NAME}")
