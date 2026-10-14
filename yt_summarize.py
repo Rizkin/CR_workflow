@@ -2732,6 +2732,8 @@ def send_telegram(text: str) -> bool:
 
 def _document_mime(path: Path) -> str:
     suf = path.suffix.lower()
+    if suf == ".pdf":
+        return "application/pdf"
     if suf == ".docx":
         return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     if suf == ".pptx":

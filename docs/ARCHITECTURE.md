@@ -1,6 +1,6 @@
 # Architecture
 
-CR_workflow turns a small set of YouTube channels and playlists (plus a combined **X desk** tweet file) into one morning note. A Windows Task Scheduler job at **7:00 a.m. India Standard Time** lists uploads from the previous **1 IST calendar day**, writes per-video markdown, pulls in-window originals and quote tweets, builds a **local** daily digest, renders `summaries/cleaned-YYYY-MM-DD.pptx` from `prompts/daily_brief.txt`, and sends **that one file** to Telegram.
+CR_workflow turns a small set of YouTube channels and playlists (plus a combined **X desk** tweet file) into one morning note. A Windows Task Scheduler job at **7:00 a.m. India Standard Time** lists uploads from the previous **1 IST calendar day**, writes per-video markdown, pulls in-window originals and quote tweets, builds a **local** daily digest, renders `summaries/cleaned-YYYY-MM-DD.pdf`, and sends **that one file** to Telegram.
 
 The digest is an intermediate corpus (markdown + Word). It is not delivered. The cleaned deck is the note the user reads.
 
@@ -10,23 +10,25 @@ The digest is an intermediate corpus (markdown + Word). It is not delivered. The
 flowchart TD
   A["Task Scheduler 07:00 IST<br/>CR_workflow Daily Brief"] --> B[daily_run.py]
   B --> C[Wait for network after wake]
-  C --> D["Phase 1: captions (no GPU)"]
+  C --> Disk{Summary files already on disk?}
+  Disk -->|yes| T["Phase 3b: tweet_pull → summaries/X desk/"]
+  Disk -->|no| D["Phase 1: captions (no GPU)"]
   D --> E["List videos: previous 1 IST calendar day"]
   E --> W["Phase 2: Whisper queue then unload"]
   W --> F["Phase 3: Ollama per-video summarize"]
-  F --> T["Phase 3b: tweet_pull → summaries/X desk/"]
-  T --> G{Any new YouTube videos?}
-  G -->|no| H["Skip digest, cleaned brief, Telegram file<br/>(X desk file still written if tweets exist)<br/>exit 0 — no failure ping"]
+  F --> T
+  T --> G{YouTube summaries on disk?}
+  G -->|no| H["Skip digest, cleaned brief, Telegram file<br/>(already-saved videos still count; tweets alone do not)<br/>exit 0 — no failure ping"]
   G -->|yes| I["Phase 3c: Ollama digest (includes X desk)"]
-  I --> J["Phase 4: prompts/daily_brief.txt via OpenRouter"]
-  J --> K["summaries/cleaned-YYYY-MM-DD.pptx"]
+  I --> J["Phase 4: unload Ollama → cleaned brief + Forge photos → PDF"]
+  J --> K["summaries/cleaned-YYYY-MM-DD.pdf"]
   K --> L["One Telegram sendDocument"]
   H --> M["Upsert token_usage.csv"]
   L --> M
   B -.-> N["On exception: logs/errors.log<br/>+ ERROR_LOG.md open stub<br/>+ short Telegram failure ping"]
 ```
 
-Empty YouTube day (zero new videos) is success: exit **0**, CSV row still written (often zeros), **no** failure ping. Tweets are still pulled first; an X desk file does **not** unblock digest/brief/Telegram.
+If that content day already has YouTube summary files, the job does not call yt-dlp again. A day with no summary files still lists YouTube. An X desk file alone does not send the deck. Exit **0** and a CSV row either way. **No** failure ping when the day is empty.
 
 Job-level failure (crash, Ollama/OpenRouter hard error, Telegram send of the brief fails): exit non-zero, short Telegram text ping (no secrets), stub in `docs/ERROR_LOG.md`, line in `logs/errors.log`.
 
@@ -46,7 +48,7 @@ Job-level failure (crash, Ollama/OpenRouter hard error, Telegram send of the bri
 | `error_log.py` | Redaction; `logs/errors.log`; ERROR_LOG stubs / recovered |
 | `channels.txt` | Channel URLs / @handles / playlist URLs (one per line) |
 | `env.example` | `.env` key names (copy to `.env`; never commit secrets) |
-| `summaries/` | Per-video `.md`, `X desk/YYYYMMDD_tweets.md`, `digest_YYYYMMDD.md`/`.docx`, `cleaned-YYYY-MM-DD.pptx` |
+| `summaries/` | Per-video `.md`, `X desk/YYYYMMDD_tweets.md`, `digest_YYYYMMDD.md`/`.docx`, `cleaned-YYYY-MM-DD.pdf` (docx kept beside it) |
 | `logs/daily_YYYYMMDD.log` | Full job stdout (run-morning IST date) |
 | `logs/errors.log` | Append-only exceptions (tokens redacted) |
 | `docs/` | This file, `OPERATIONS.md`, `ERROR_LOG.md` |
@@ -74,11 +76,11 @@ Standalone CLI and the daily-run phase after YouTube, before digest. Reads `twee
 
 ### `daily_run.py`
 
-Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI; `OPENROUTER_API_KEY` required). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3** Ollama per-video summarize. **Phase 3b** `tweet_pull` (X desk). **Phase 3c+** digest and the cleaned deck only if `newly_summarized >= 1` from YouTube. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, `cleaned_brief.run_cleaned_brief` reads `prompts/daily_brief.txt`, calls OpenRouter, writes `summaries/cleaned-YYYY-MM-DD.pptx`, and sends **only that file** via Telegram `sendDocument` (can fail the job). `--no-telegram` skips the send.
+Scheduled and ad-hoc (`--once`, `--date`, `--dry-run`, `--register-task`). **Phase 0** preflight (Ollama tags; optional Whisper CLI; `OPENROUTER_API_KEY` required). **Phase 1** all captions. **Phase 2** Whisper then unload. **Phase 3** Ollama per-video summarize. **Phase 3b** `tweet_pull` (X desk). **Phase 3c+** digest and the cleaned deck when the content day has YouTube summary files on disk. If those files already exist, phases 1–3 do not call yt-dlp. Tweets alone do not open that path. Always lists with `no_telegram=True` for the summarizer so per-video messages stay off. After a digest exists, `cleaned_brief.run_cleaned_brief` writes `summaries/cleaned-YYYY-MM-DD.docx` from the digest text (OpenRouter only if `CLEANED_BRIEF_ENRICH=1`), converts it to `cleaned-YYYY-MM-DD.pdf` with Word, and sends **only the PDF** via Telegram `sendDocument` (can fail the job). The docx stays on disk. `--no-telegram` skips the send.
 
 ### `cleaned_brief.py`
 
-`cleaned_brief.py summaries/digest_YYYYMMDD.docx` writes `cleaned-YYYY-MM-DD.pptx`. Does not fetch YouTube. `--telegram` sends that deck. Proper names missing from the digest are dropped. Figures the model adds are marked in `shaded_phrases` and drawn with a gray highlight.
+`cleaned_brief.py summaries/digest_YYYYMMDD.docx` writes `cleaned-YYYY-MM-DD.docx` and converts it to `cleaned-YYYY-MM-DD.pdf`. Does not fetch YouTube. `--telegram` sends the PDF. Navy title bands, an accent rail, and a shaded So-what box carry the color scheme. One local Forge stock photo sits beside each item. Figures the model adds are marked in `shaded_phrases` and drawn with a gray highlight.
 
 ### `analyst_brief.py`
 
@@ -114,4 +116,4 @@ Columns: `date,prompt_tokens,completion_tokens,total_tokens,usd_est,model`. One 
 
 ## Why one Telegram file
 
-The digest is a rollup of per-video summaries, grouped by **source**. It stays on disk. `daily_run` sends one Telegram `sendDocument`: `summaries/cleaned-YYYY-MM-DD.pptx` (caption `Cleaned brief YYYY-MM-DD`), written from `prompts/daily_brief.txt`. Failure pings are short **text**, not a second document.
+The digest is a rollup of per-video summaries, grouped by **source**. It stays on disk. `daily_run` sends one Telegram `sendDocument`: `summaries/cleaned-YYYY-MM-DD.pdf` (caption `Cleaned brief YYYY-MM-DD`). Failure pings are short **text**, not a second document.

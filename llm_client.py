@@ -272,6 +272,24 @@ def _launch_ollama(path: str) -> None:
     subprocess.Popen(argv, **kwargs)
 
 
+def unload_ollama_model(model: str | None = None) -> str:
+    """Ask Ollama to drop a loaded model from VRAM (keep_alive=0). Never raises."""
+    target = (model or OLLAMA_MODEL or "").strip()
+    if not target:
+        return "Ollama unload skipped (no model name)"
+    try:
+        r = requests.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json={"model": target, "keep_alive": 0, "prompt": ""},
+            timeout=30,
+        )
+    except requests.RequestException as e:
+        return f"Ollama unload failed ({type(e).__name__})"
+    if r.ok:
+        return f"Ollama unloaded {target}"
+    return f"Ollama unload HTTP {r.status_code} for {target}"
+
+
 def ensure_ollama_running(
     *,
     wait: float | None = None,

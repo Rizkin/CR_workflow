@@ -24,7 +24,7 @@ copy env.example .env   # once; then fill key values in .env (never commit it)
 | `.\.venv\Scripts\python.exe tweet_pull.py --date 2026-08-25` | X desk only: last_tweets → `summaries/X desk/20260825_tweets.md` |
 | `.\.venv\Scripts\python.exe test_tweet_pull.py` | Tweet list/window/classify/cap/digest unit tests (mocked HTTP) |
 | `.\.venv\Scripts\python.exe yt_summarize.py --digest --date 2026-08-25` | Rebuild digest from on-disk summaries |
-| `.\.venv\Scripts\python.exe cleaned_brief.py summaries\digest_20260825.docx` | Cleaned `.pptx` only (no YouTube). Needs `OPENROUTER_API_KEY` |
+| `.\.venv\Scripts\python.exe cleaned_brief.py summaries\digest_20260825.docx` | Cleaned `.pdf` (docx kept beside it; no YouTube). Word converts it. Starts Forge if port 7860 is closed. OpenRouter only if `CLEANED_BRIEF_ENRICH=1` |
 | `.\.venv\Scripts\python.exe analyst_brief.py summaries\digest_20260825.docx` | Older Word brief (not used by the 7:00 a.m. job) |
 | `.\.venv\Scripts\python.exe test_token_usage.py` | IST window + CSV unit tests |
 | `.\.venv\Scripts\python.exe test_captions.py` | Caption 429 vs missing-track classification; Whisper provider order |
@@ -58,14 +58,15 @@ The 7:00 a.m. job lists `channels.txt` with yt-dlp. YouTube may reject a logged-
 
 ## GPU phases (RTX 3050 4GB)
 
-Never run Whisper and Ollama on the GPU at the same time.
+Never run Whisper, Ollama, and the Forge checkpoint on the GPU at the same time.
 
-0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only).
+0. **Preflight** — `GET /api/tags` must list `qwen3.5:2b`. If Ollama is down and `OPENROUTER_API_KEY` is blank, the job fails immediately (no YouTube scrape). Whisper CLI is optional (warn only). Forge: probe `FORGE_URL` (default `http://127.0.0.1:7860`) at `/sdapi/v1/sd-models`. A closed port starts `FORGE_BAT` (`D:\stable-diffusion-webui-forge\webui-user.bat`) and waits up to 3 minutes, then `POST /sdapi/v1/unload-checkpoint` so the weights leave VRAM. HTTP 404 means the UI is up without `--api`; the job does not start a second Forge. `webui-user.bat` needs `set COMMANDLINE_ARGS=--xformers --always-low-vram --api` (no `--autolaunch`). A failed Forge start is a warning only — the text brief still sends.
 1. **Captions** — all videos, no GPU.
 2. **Whisper** — queued local faster-whisper jobs only, then unload (subprocess exit).
-3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest (digest only if YouTube newly_summarized ≥ 1). The cleaned deck is a separate OpenRouter call.
+3. **Ollama** — per-video summarize, then X desk tweets (`TWEET_SYSTEM`), then digest when that content day has YouTube summary files (already-saved files count; tweets alone do not).
+4. **Unload Ollama** (`keep_alive=0`), then cleaned brief: **one Word section per digest video**, using that video’s own title, TL;DR, and key points (not a model rewrite that drops channels). Dark phone page (5.5 in wide, large type): navy `#051C2C` title bands, accent `#00A3E0`, So-what fill `#0C3344`, gold `#FFD166` on estimated phrases. The photo sits full width under the title. The image step calls Forge again and requests one 512×512 stock photo per video. The look follows the source section: ThePrint uses an architectural photo (duotone poster when the item is a protest), Looking for Black Swans and The Duran use a war-room still life, Mario Nawfal uses cinematic dusk, ClearValue Tax uses a data-mood abstract, The Burning Archive uses an archival photo, and anything else uses a muted editorial photo. War-room, duotone, and data-mood load DreamShaper; the photo styles load Realistic Vision. People and their names are removed from the prompt, and the negative prompt blocks faces, lettering, flags, insignia, and gore. Both `.safetensors` files have to be in `models\Stable-diffusion`. Item headings are kept with the paragraph under them. A direct `cleaned_brief.py` run starts `webui-user.bat` itself when port 7860 is closed. A failed image drops that picture only and is logged. Set `CLEANED_BRIEF_ENRICH=1` to let `CLEANED_BRIEF_MODEL` add So-what lines without removing digest text.
 
-Keep the Ollama Windows app / `ollama serve` running overnight. Laptop AC + logged-on policy is unchanged.
+Keep the Ollama Windows app / `ollama serve` running overnight. Forge can stay up with the checkpoint unloaded, or the job will cold-start `webui-user.bat`. That bat must include `--api` or the picture step sees HTTP 404 and ships the text deck. Leave `--autolaunch` off. Keep numpy at 1.26.2 in the Forge venv. Laptop AC + logged-on policy is unchanged.
 
 On the RTX 3050 Laptop (4GB VRAM), send explicit Ollama `options`: `OLLAMA_NUM_CTX` (default **24576**) and `OLLAMA_NUM_GPU` (default **99** — full offload for qwen3.5:2b). `ollama ps` PROCESSOR % is **VRAM vs RAM**, not a utilization slider and not exactly layer %. Local summaries single-pass up to ~20k words at that ctx. Chat requests set `think: false` by default so Qwen3.5 returns `message.content`. `OLLAMA_THINK=true` is summaries-only; JSON/brief calls always send `think: false` because CoT empties `content` and breaks `format=json`. Empty content with think on retries once with think off.
 
@@ -98,9 +99,7 @@ Overnight:
 
 ## Empty-day skip
 
-If **zero YouTube videos** are newly summarized (`newly_summarized < 1`): skip digest, skip the cleaned brief, skip the file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping. “No new videos” is success.
-
-This skip does **not** look at tweets. If YouTube is empty but `tweet_pull` found posts, the job still **writes** `summaries/X desk/YYYYMMDD_tweets.md` and still **skips** digest / brief / Telegram. Tweets alone never open the digest path.
+If the content day already has YouTube summary files, the job does **not** call yt-dlp (no channel listing, no upload-date fetch, no captions, no audio). It builds the digest from those files and sends `cleaned-YYYY-MM-DD.pdf`. If the day has **no** YouTube summary files, it lists YouTube once. An X desk file alone does not send the deck. Still upsert today’s `token_usage.csv` row. **No** failure ping when the day is empty.
 
 ## X desk (tweets)
 
@@ -148,9 +147,16 @@ Copy `env.example` to `.env`. Values never belong in logs, git, or chat.
 
 **Optional OpenRouter fallback**
 
-- `OPENROUTER_API_KEY` — required for the cleaned brief (`cleaned-YYYY-MM-DD.pptx`). Also the fallback if Ollama is down or `LLM_BACKEND=openrouter`.
+- `OPENROUTER_API_KEY` — required before the morning job starts. The cleaned brief (`cleaned-YYYY-MM-DD.pdf`) calls OpenRouter only when `CLEANED_BRIEF_ENRICH=1`. Also the fallback if Ollama is down or `LLM_BACKEND=openrouter`.
 - `OPENROUTER_MODEL` (optional; default `anthropic/claude-haiku-5.5`)
-- `CLEANED_BRIEF_MODEL` (optional; default `anthropic/claude-haiku-5.5`) — the cleaned `.pptx` only
+- `CLEANED_BRIEF_MODEL` (optional; default `qwen/qwen3.5-flash-02-23`) — optional enrich on the cleaned `.docx` only ($0.065 / $0.26 per 1M)
+
+**Local Forge images (cleaned brief)**
+
+- `FORGE_URL` (default `http://127.0.0.1:7860`)
+- `FORGE_BAT` (default `D:\stable-diffusion-webui-forge\webui-user.bat`) — Phase 0 and `cleaned_brief.py` start this when the port is closed. `COMMANDLINE_ARGS` must include `--api`
+- `FORGE_CHECKPOINT` (default `dreamshaper`) — substring of the model Forge should load before the first image
+- `FORGE_WAIT_SECONDS` (default 180), `FORGE_IMAGE_TIMEOUT` (default 180). The first image loads the checkpoint, so the image timeout matches the cold-start wait.
 
 **X / twitterapi.io (required for tweet pull)**
 

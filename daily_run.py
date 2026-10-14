@@ -44,7 +44,14 @@ import yt_summarize as yts  # noqa: E402
 import tweet_pull  # noqa: E402
 from brief_core import BriefError  # noqa: E402
 from cleaned_brief import CleanedBriefError, cleaned_output_path, run_cleaned_brief  # noqa: E402
-from llm_client import LlmError, default_model, preflight_llm, reset_backend  # noqa: E402
+from forge_client import ensure_forge_running  # noqa: E402
+from llm_client import (  # noqa: E402
+    LlmError,
+    default_model,
+    preflight_llm,
+    reset_backend,
+    unload_ollama_model,
+)
 import whisper_local  # noqa: E402
 from error_log import mark_recovered, record_job_failure, redact  # noqa: E402
 
@@ -158,6 +165,11 @@ def _summarizer_args(content_day: date, *, no_telegram: bool) -> argparse.Namesp
     )
 
 
+def youtube_items_on_disk(items: list[dict]) -> list[dict]:
+    """Per-video summaries for the day. X desk tweet files do not count."""
+    return [it for it in items if it.get("video_id") != "tweets"]
+
+
 def send_or_fail(path: Path, caption: str) -> None:
     if yts.send_telegram_document(path, caption):
         log(f"Sent Telegram document: {path.name}")
@@ -172,14 +184,14 @@ def send_or_fail(path: Path, caption: str) -> None:
 def run_job(content_day: date, *, no_telegram: bool) -> int:
     """Full stack for one IST content day. Returns process exit code.
 
-    GPU phases (never overlap Whisper and Ollama):
-      0 preflight (CPU)
-      1 captions for all videos (no GPU)
+    GPU phases (never overlap Whisper, Ollama, and Forge checkpoint):
+      0 preflight (CPU): Ollama, Whisper, OpenRouter key, Forge start + unload
+      1 captions for all videos (no GPU; skipped when that day's summaries exist)
       2 queued Whisper, then unload Whisper
       3 summarize (Ollama)
       3b X desk tweets (twitterapi.io + Ollama)
-      3c digest (Ollama; skipped when newly_summarized < 1)
-      4 cleaned brief (OpenRouter, prompts/daily_brief.txt → pptx)
+      3c digest when the content day has YouTube summary files on disk
+      4 unload Ollama → cleaned brief (digest text + local Forge stock photos → pdf)
       5 Telegram + token CSV (CPU; CSV flushed in main)
     """
     reset_usage()
@@ -193,6 +205,7 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         raise CleanedBriefError(
             "OPENROUTER_API_KEY isn't set. The cleaned brief is the file Telegram sends."
         )
+    log(f"Forge: {ensure_forge_running()}")
     ns = _summarizer_args(content_day, no_telegram=True)
     ns.model = default_model()
     yts.MAX_RETRIES = max(0, int(ns.max_retries))
@@ -202,11 +215,38 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
         f"listing window {win_start.strftime('%Y-%m-%d %H:%M')} <= t < "
         f"{win_end.strftime('%Y-%m-%d %H:%M')} IST ({DEFAULT_LOOKBACK_DAYS} day(s)) | "
         f"outputs digest_{content_day.strftime('%Y%m%d')}.md/.docx, "
-        f"cleaned-{content_day.isoformat()}.pptx | model={ns.model}"
+        f"cleaned-{content_day.isoformat()}.pdf | model={ns.model}"
     )
-    log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
-    rc, newly = yts.run_channels_file(ns, auto_digest=False)
-    log(f"Channel pass: newly_summarized={newly} exit={rc}")
+    channels = yts.parse_channels_file(Path(ns.channels))
+    on_disk = youtube_items_on_disk(
+        yts.collect_digest_items(
+            SAVE_DIR,
+            ns.days,
+            channels,
+            content_day=content_day,
+            lookback_days=DEFAULT_LOOKBACK_DAYS,
+        )
+    )
+    if on_disk:
+        log(
+            f"{len(on_disk)} YouTube summary file(s) already on disk for "
+            f"{content_day.isoformat()}; skipping YouTube listing, upload-date "
+            "fetches, captions, and audio."
+        )
+        rc = 0
+    else:
+        log("Phase 1–3: captions (no GPU) → Whisper → unload → Ollama summarize")
+        rc, newly = yts.run_channels_file(ns, auto_digest=False)
+        log(f"Channel pass: newly_summarized={newly} exit={rc}")
+        on_disk = youtube_items_on_disk(
+            yts.collect_digest_items(
+                SAVE_DIR,
+                ns.days,
+                channels,
+                content_day=content_day,
+                lookback_days=DEFAULT_LOOKBACK_DAYS,
+            )
+        )
 
     log("Phase 3b: X desk tweets (after YouTube, before digest)")
     t_tweets = time.perf_counter()
@@ -218,25 +258,26 @@ def run_job(content_day: date, *, no_telegram: bool) -> int:
     )
     log(f"X desk wall {time.perf_counter() - t_tweets:.1f}s path={tweet_path or 'skipped'}")
 
-    if newly < 1:
+    if not on_disk:
         log(
-            f"No new videos; skipping digest, cleaned brief, and the Telegram send "
+            f"No YouTube summaries for {content_day.isoformat()}; "
+            f"skipping digest, cleaned brief, and the Telegram send "
             f"(X desk file is still written when tweets exist). "
             f"Job wall {time.perf_counter() - job_t0:.1f}s"
         )
         return rc
 
-    channels = yts.parse_channels_file(Path(ns.channels))
     t_digest = time.perf_counter()
     result = yts.build_and_deliver_digest(ns, channel_urls=channels)
     log(f"Digest wall {time.perf_counter() - t_digest:.1f}s")
     if result is None:
-        log("ERROR: at least one new video but digest was not built")
+        log("ERROR: YouTube summaries are on disk but the digest was not built")
         return 1
     _md_path, docx_path = result
     log(f"Digest kept local (not sent to Telegram): {_md_path.name} + {docx_path.name}")
 
-    log(f"Phase 4: cleaned brief from {docx_path.name} (OpenRouter) ...")
+    log(f"Phase 4: unload Ollama, then cleaned brief from {docx_path.name} ...")
+    log(unload_ollama_model(ns.model))
     t_brief = time.perf_counter()
     out = run_cleaned_brief(docx_path, date_iso=content_day.isoformat())
     log(f"Phase 4 cleaned brief wall {time.perf_counter() - t_brief:.1f}s")
@@ -308,7 +349,7 @@ def _task_xml(start_boundary: str, python_exe: Path, workdir: Path) -> str:
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
     <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings>
       <StopOnIdleEnd>false</StopOnIdleEnd>
       <RestartOnIdle>false</RestartOnIdle>
@@ -430,7 +471,8 @@ def print_dry_run(content_day: date, morning_ymd: str) -> None:
     log(f"X desk brief: {SAVE_DIR / tweet_pull.X_DESK_NAME / f'{ymd}_brief.md'}")
     log(f"X desk review: {SAVE_DIR / tweet_pull.X_DESK_NAME / f'{ymd}_review.md'}")
     log(f"Digest: {SAVE_DIR / f'digest_{ymd}.md'} + .docx")
-    log(f"Cleaned brief: {cleaned_output_path(SAVE_DIR / f'digest_{ymd}.docx', content_day.isoformat())}")
+    brief_docx = cleaned_output_path(SAVE_DIR / f"digest_{ymd}.docx", content_day.isoformat())
+    log(f"Cleaned brief: {brief_docx.with_suffix('.pdf')} (docx kept beside it)")
     log(f"Token CSV: {DEFAULT_CSV_PATH} row date={content_day.isoformat()}")
     log(f"Log file: {LOG_DIR / f'daily_{morning_ymd}.log'}")
     log(f"Task name: {TASK_NAME}")
