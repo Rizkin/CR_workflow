@@ -115,9 +115,9 @@ Windows Task Scheduler runs **`CR_workflow Daily Brief`** every day at **07:00 I
 2. **Phase 1:** captions only (no GPU). Sleeps **before** each caption fetch (default 15s). Timedtext 429 is retried per video, then yt-dlp subs. One video’s 429 does not abort the batch.
 3. **Phase 2:** all queued Whisper jobs (local faster-whisper first), then **unload Whisper** so VRAM is free.
 4. **Phase 3+:** Ollama summarize + digest (never overlapping Whisper GPU). Skip already-saved ids; skip >90 min.
-5. If **≥1 new video**: build `digest_YYYYMMDD.md` + `.docx` (local only), then `cleaned-YYYY-MM-DD.pdf` and send **only that PDF** via Telegram `sendDocument`. The docx is kept beside the PDF.
-6. If **0 new videos**: skip digest, skip the cleaned brief, skip the file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping.
-7. If the Python job **exits non-zero** (Ollama down with no fallback, crash, Telegram send of the brief fails), send a **short Telegram text** ping that it failed (no secrets). “No new videos” is success.
+5. If that content day already has YouTube summary files, skip yt-dlp (no new listing, dates, captions, or audio) and build `digest_YYYYMMDD.md` + `.docx` from those files, then `cleaned-YYYY-MM-DD.pdf` and send **only that PDF** via Telegram `sendDocument`. A day with no summary files still lists YouTube once. The docx is kept beside the PDF.
+6. If the day has **no** YouTube summary files after listing: skip digest, skip the cleaned brief, skip the file send. Exit **0**. Still upsert today’s `token_usage.csv` row (often 0). **No** failure ping. Tweets alone do not open the deck.
+7. If the Python job **exits non-zero** (Ollama down with no fallback, crash, Telegram send of the brief fails), send a **short Telegram text** ping that it failed (no secrets). An empty YouTube day is success.
 
 Output filenames and the CSV `date` column use the **content day** (yesterday IST — the 1-day lookback window), not the morning’s date. Logs use the **run-morning** IST date: `logs/daily_YYYYMMDD.log`.
 
